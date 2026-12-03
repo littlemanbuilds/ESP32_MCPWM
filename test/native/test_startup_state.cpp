@@ -11,7 +11,10 @@
 
 #include <HBridgeMotor.h>
 #include <mock_hal.h>
+#include <esp_idf_version.h>
 #include <soc/gpio_sig_map.h>
+#include <soc/soc_caps.h>
+#include <algorithm>
 #include <cmath>
 #include <functional>
 #include <iostream>
@@ -190,7 +193,7 @@ void testHiZSetupIsInactiveWithoutEnabledWindow()
 
     checkState(outputState(), {LOW, 0.0f, 0.0f, false});
     const int en_low = findEvent(mock_hal::EventKind::GpioLatch, 8, LOW);
-    const int en_output = findEvent(mock_hal::EventKind::PinMode, 8, OUTPUT);
+    const int en_output = findEvent(mock_hal::EventKind::PinMode, 8, OUTPUT | PULLDOWN);
     CHECK(en_low >= 0);
     CHECK(en_output >= 0);
     CHECK(en_low < en_output);
@@ -1218,6 +1221,193 @@ void testRepeatedSetupContainmentFailuresTakePrecedence()
     mock_hal::fault_deinit_result = ESP_OK;
 }
 
+void testRejectsMalformedActiveFaultAction()
+{
+    mock_hal::reset();
+    HBridgeMotor motor;
+    auto config = faultConfig(FaultAction::Coast);
+    config.fault_action = static_cast<FaultAction>(255);
+    CHECK(!motor.setup(hardware(), behavior(FreewheelMode::HiZ), config, {}).ok());
+    CHECK(mock_hal::events.empty());
+    CHECK(motor.drive(500, Dir::CW).error == MotorOperationError::NotSetup);
+}
+
+void testRejectsMalformedDirection()
+{
+    mock_hal::reset();
+    HBridgeMotor motor;
+    CHECK(motor.setup(hardware()).ok());
+    const auto invalid = static_cast<Dir>(255);
+    mock_hal::events.clear();
+    CHECK(motor.drive(500, invalid).error == MotorOperationError::InvalidCommand);
+    CHECK(motor.drivePercent(50, invalid).error == MotorOperationError::InvalidCommand);
+    CHECK(motor.setSpeed(500, invalid).error == MotorOperationError::InvalidCommand);
+    CHECK(motor.setSpeedPercent(50, invalid).error == MotorOperationError::InvalidCommand);
+    CHECK(IMotorDriver::changeDir(invalid) == invalid);
+    CHECK(mock_hal::events.empty());
+    CHECK(motor.drive(500, Dir::CCW).ok());
+}
+
+void testRejectsMalformedFreewheel()
+{
+    mock_hal::reset();
+    HBridgeMotor motor;
+    const auto invalid = static_cast<FreewheelMode>(255);
+    CHECK(!motor.setup(hardware(), behavior(invalid)).ok());
+    CHECK(mock_hal::events.empty());
+    CHECK(motor.setup(hardware(), behavior(FreewheelMode::HiZ)).ok());
+    CHECK(motor.drive(500, Dir::CW).ok());
+    mock_hal::events.clear();
+    CHECK(motor.setFreewheelMode(invalid).error == MotorOperationError::InvalidCommand);
+    CHECK(motor.applyFreewheel(invalid).error == MotorOperationError::InvalidCommand);
+    CHECK(mock_hal::events.empty());
+    CHECK(motor.status().output_mode == MotorOutputMode::DriveCW);
+    CHECK(motor.coast().ok());
+    CHECK(mock_hal::pin_levels[8] == LOW);
+}
+
+void testFirstDitherPhaseFailureAndRetry()
+{
+    mock_hal::reset();
+    HBridgeMotor motor;
+    CHECK(motor.setup(hardware()).ok());
+    CHECK(motor.drive(500, Dir::CW).ok());
+    mock_hal::duty_results = {-1, ESP_OK, ESP_OK};
+    CHECK(motor.softBrakeNow(256).error == MotorOperationError::HardwareWriteFailed);
+    CHECK(!motor.status().dither_active);
+    CHECK(!mock_hal::last_timer->active);
+    CHECK(motor.status().output_mode == MotorOutputMode::Coast);
+    CHECK(mock_hal::pin_levels[8] == LOW);
+    CHECK(motor.softBrakeNow(256).ok());
+    CHECK(motor.status().dither_active);
+    CHECK(mock_hal::last_timer->active);
+}
+
+void testFailedDriveDiagnosticsDistinguishDemandFromOutput()
+{
+    mock_hal::reset();
+    HBridgeMotor motor;
+    CHECK(motor.setup(hardware()).ok());
+    const auto first = motor.drive(500, Dir::CW);
+    CHECK(first.ok());
+    mock_hal::duty_results = {-1, ESP_OK, ESP_OK};
+    const auto failed = motor.drive(700, Dir::CW);
+    CHECK(failed.error == MotorOperationError::HardwareWriteFailed);
+    CHECK(!failed.changed);
+    CHECK(failed.sequence == first.sequence);
+    const auto status = motor.status();
+    CHECK(status.output_mode == MotorOutputMode::DriveCW);
+    CHECK_NEAR(status.commanded_a_percent, 700.0f * 100.0f / 1023.0f, 0.001f);
+    CHECK(!status.enable_asserted);
+    CHECK(!status.recovery_inhibited);
+    CHECK(!motor.readback().enable_asserted);
+    CHECK(motor.readback().duty_a_percent == 0.0f);
+}
+
+void testSupersededDitherWriteFailurePreservesNewerDrive()
+{
+    mock_hal::reset();
+    HBridgeMotor motor;
+    CHECK(motor.setup(hardware(), behavior(FreewheelMode::DitherBrake, 256, true)).ok());
+    race_motor = &motor;
+    race_action = RaceAction::Drive;
+    race_result = {};
+    mock_hal::duty_results = {ESP_OK, -1, ESP_OK, ESP_OK};
+    // A writes successfully, B fails, and the newer drive runs on unlock
+    // before the timer callback can take any further containment action.
+    mock_hal::duty_hook = [] { mock_hal::critical_exit_hook = &issueRaceCommand; };
+    mock_hal::fireTimer(mock_hal::last_timer);
+    CHECK(race_result.ok());
+    CHECK(motor.status().output_mode == MotorOutputMode::DriveCW);
+    CHECK(motor.status().last_operation == MotorOperation::Drive);
+    CHECK(motor.status().last_error == MotorOperationError::None);
+    CHECK(!motor.status().dither_active);
+    CHECK(!mock_hal::last_timer->active);
+    CHECK(mock_hal::pin_levels[8] == HIGH);
+    CHECK_NEAR(outputState().a, 700.0f * 100.0f / 1023.0f, 0.001f);
+    race_motor = nullptr;
+}
+
+void testStrengthChangeRestartsDitherOnce()
+{
+    mock_hal::reset();
+    HBridgeMotor motor;
+    CHECK(motor.setup(hardware(), behavior(FreewheelMode::DitherBrake, 256, true)).ok());
+    mock_hal::events.clear();
+    CHECK(motor.softBrakeNow(511).ok());
+    CHECK(std::count_if(mock_hal::events.begin(), mock_hal::events.end(),
+                        [](const mock_hal::Event &event) { return event.kind == mock_hal::EventKind::TimerStart; }) == 1);
+    CHECK(motor.status().dither_active);
+    CHECK(mock_hal::last_timer->active);
+}
+
+void testMalformedConfigurationBeforePeripheralInitialization()
+{
+    mock_hal::reset();
+    HBridgeMotor motor;
+    auto hw = hardware();
+    hw.en_pin = -2;
+    CHECK(!motor.setup(hw).ok());
+    CHECK(mock_hal::events.empty());
+    hw = hardware();
+    hw.use_deadtime = true;
+    hw.deadtime_type = MCPWM_DEADTIME_TYPE_MAX;
+    CHECK(motor.setup(hw).error == MotorSetupError::InvalidDeadtime);
+    MotorCaptureConfig capture{};
+    capture.cap_gpio = 11;
+    capture.edge = static_cast<CaptureEdge>(255);
+    CHECK(!motor.setup(hardware(), behavior(FreewheelMode::HiZ), {}, capture).ok());
+    capture.cap_gpio = -2;
+    CHECK(!motor.setup(hardware(), behavior(FreewheelMode::HiZ), {}, capture).ok());
+    MotorSafetyConfig software{};
+    software.fault_gpio = -2;
+    CHECK(!motor.setup(hardware(), behavior(FreewheelMode::HiZ), software, {}).ok());
+    MotorHardwareFaultConfig fault{};
+    fault.mode = static_cast<HardwareFaultMode>(255);
+    fault.fault_gpio = 10;
+    CHECK(motor.setup(hardware(), behavior(FreewheelMode::HiZ), {}, {}, fault).error ==
+          MotorSetupError::InvalidHardwareFaultConfig);
+    fault.mode = HardwareFaultMode::OneShot;
+    fault.action_b = static_cast<HardwareFaultOutputAction>(255);
+    CHECK(motor.setup(hardware(), behavior(FreewheelMode::HiZ), {}, {}, fault).error ==
+          MotorSetupError::InvalidHardwareFaultConfig);
+    CHECK(mock_hal::events.empty());
+}
+
+void testDirectReversalHidesThePreviousActiveCompare()
+{
+    for (const auto resolution : {MotorPwmResolution::Legacy,
+                                  MotorPwmResolution::CenterAligned20kHzHighResolution})
+    {
+#if !(CONFIG_IDF_TARGET_ESP32S3 && ESP_IDF_VERSION == ESP_IDF_VERSION_VAL(5, 5, 4))
+        if (resolution != MotorPwmResolution::Legacy)
+            continue;
+#endif
+        for (const auto direction : {Dir::CW, Dir::CCW})
+        {
+            mock_hal::reset();
+            HBridgeMotor motor;
+            auto hw = hardware();
+            hw.counter = MCPWM_UP_DOWN_COUNTER;
+            hw.pwm_resolution = resolution;
+            mock_hal::observed_enable_pin = hw.en_pin;
+            CHECK(motor.setup(hw).ok());
+            CHECK(motor.drive(500, direction).ok());
+            delayMicroseconds(60);
+            const auto previous = direction == Dir::CW ? 0U : 1U;
+            const auto &timer = mock_hal::pwm_timers[0][0];
+            CHECK(timer.highTicksForCompare(timer.active_compare[previous]) > 0U);
+            CHECK(motor.drive(700, IMotorDriver::changeDir(direction)).ok());
+            CHECK(mock_hal::pin_levels[hw.en_pin] == HIGH);
+            CHECK(timer.highTicksForCompare(timer.active_compare[previous]) == 0U);
+            delayMicroseconds(60);
+            CHECK(timer.highTicksForCompare(timer.active_compare[1U - previous]) > 0U);
+            CHECK(mock_hal::unsafe_routes == 0U);
+            CHECK(mock_hal::remaps_while_enabled == 0U);
+        }
+    }
+}
+
 void testDitherWriteFailureTerminatesAndContains()
 {
     mock_hal::reset();
@@ -1401,6 +1591,10 @@ void testCaptureBehaviorRemainsUnchanged()
     mock_hal::invokeInterrupt(11);
     CHECK(last_capture_period == 36u);
     CHECK(driver->getLastCapturePeriodUs() == 36u);
+    const auto capture_sequence = motor.status().capture_sequence;
+    delayMicroseconds(1000);
+    CHECK(driver->getLastCapturePeriodUs() == 36u);
+    CHECK(motor.status().capture_sequence == capture_sequence);
 }
 
 
@@ -1656,6 +1850,140 @@ void testCenterAlignedWaveformUsesRequestedFrequency()
     CHECK(motor.disableOutputs().ok());
     CHECK(!motor.readback().enable_asserted);
 }
+
+void testHighResolutionConfiguration()
+{
+    mock_hal::reset();
+    HBridgeMotor motor;
+    auto hw = hardware();
+    hw.pwm_resolution = static_cast<MotorPwmResolution>(255);
+    CHECK(motor.setup(hw).error == MotorSetupError::Unsupported);
+    hw.pwm_resolution = MotorPwmResolution::CenterAligned20kHzHighResolution;
+    CHECK(motor.setup(hw).error == MotorSetupError::Unsupported);
+    hw.counter = MCPWM_UP_DOWN_COUNTER;
+    hw.pwm_freq_hz = 25000;
+    CHECK(motor.setup(hw).error == MotorSetupError::Unsupported);
+    CHECK(mock_hal::events.empty());
+    hw.pwm_freq_hz = 20000;
+
+#if CONFIG_IDF_TARGET_ESP32S3 && ESP_IDF_VERSION == ESP_IDF_VERSION_VAL(5, 5, 4)
+    mock_hal::group_dividers[0] = 8U;
+    CHECK(motor.setup(hw).error == MotorSetupError::HardwareInitFailed);
+    CHECK(!motor.readback().valid);
+    CHECK(mock_hal::pwm_routes.empty());
+    CHECK(mock_hal::pin_levels[hw.en_pin] == LOW);
+    CHECK(!mock_hal::running[0][0]);
+    CHECK(mock_hal::group_dividers[0] == 8U);
+    mock_hal::group_dividers[0] = 16U;
+    mock_hal::resolution_result = ESP_FAIL;
+    CHECK(motor.setup(hw).error == MotorSetupError::HardwareInitFailed);
+    CHECK(mock_hal::pwm_routes.empty());
+    mock_hal::resolution_result = ESP_OK;
+
+    MotorMCPWMConfig sibling_hw{4, 5, 9, MCPWM_UNIT_0, MCPWM_TIMER_1, MCPWM1A, MCPWM1B};
+    HBridgeMotor sibling;
+    CHECK(sibling.setup(sibling_hw).ok());
+    CHECK(sibling.drive(500, Dir::CW).ok());
+    const auto &sibling_timer = mock_hal::pwm_timers[0][1];
+    delayMicroseconds(60);
+    const auto sibling_compare = sibling_timer.active_compare;
+    CHECK(motor.setup(hw).ok());
+    const auto &pwm = mock_hal::pwm_timers[0][0];
+    CHECK(mock_hal::group_dividers[0] == 16U);
+    CHECK(sibling_timer.active_resolution_hz == 1000000U);
+    CHECK(sibling_timer.active_compare == sibling_compare);
+    CHECK(sibling.readback().frequency_hz == 20000U);
+    CHECK(pwm.period_register == 250U && pwm.active_resolution_hz == 10000000U);
+    CHECK(pwm.mode == MCPWM_UP_DOWN_COUNTER && pwm.cycleTicks() == 500U);
+    CHECK(motor.readback().frequency_hz == 20000U);
+    CHECK(!motor.reconfigureFrequency(20000).changed);
+    CHECK(motor.reconfigureFrequency(25000).error == MotorOperationError::Unsupported);
+    CHECK(motor.drive(0, Dir::CW).error == MotorOperationError::InvalidCommand);
+    CHECK(motor.drivePercent(-1, Dir::CCW).error == MotorOperationError::InvalidCommand);
+    CHECK(pwm.shadow_compare[0] == 0U && pwm.shadow_compare[1] == 0U);
+    CHECK(!motor.readback().enable_asserted);
+    HBridgeMotor conflict;
+    CHECK(conflict.setup(hw).error == MotorSetupError::ResourceConflict);
+    auto alternate = hw;
+    alternate.lpwm_pin = 20;
+    alternate.rpwm_pin = 21;
+    alternate.en_pin = 22;
+    alternate.timer = MCPWM_TIMER_2;
+    alternate.sig_l = MCPWM2A;
+    alternate.sig_r = MCPWM2B;
+    CHECK(conflict.setup(alternate).ok());
+    CHECK(conflict.readback().frequency_hz == 20000U);
+    CHECK(motor.stop().ok());
+    CHECK(motor.reconfigureFrequency(25000).error == MotorOperationError::Unsupported);
+    CHECK(motor.start().ok());
+    CHECK(motor.setup(hw).ok());
+    CHECK(motor.readback().frequency_hz == 20000U);
+    hw.pwm_resolution = MotorPwmResolution::Legacy;
+    CHECK(motor.setup(hw).ok());
+    CHECK(pwm.period_register == 50U && pwm.active_resolution_hz == 2000000U);
+    CHECK(sibling_timer.active_compare == sibling_compare);
+    CHECK(!motor.readback().enable_asserted);
+#else
+    CHECK(motor.setup(hw).error == MotorSetupError::Unsupported);
+    CHECK(mock_hal::events.empty());
+    hw.pwm_resolution = MotorPwmResolution::Legacy;
+    CHECK(motor.setup(hw).ok());
+#endif
+}
+
+#if CONFIG_IDF_TARGET_ESP32S3 && ESP_IDF_VERSION == ESP_IDF_VERSION_VAL(5, 5, 4)
+void testCenterAlignedTransfer()
+{
+    auto hw = hardware();
+    hw.counter = MCPWM_UP_DOWN_COUNTER;
+    for (const auto resolution : {MotorPwmResolution::Legacy, MotorPwmResolution::CenterAligned20kHzHighResolution})
+    {
+        mock_hal::reset();
+        HBridgeMotor motor;
+        hw.pwm_resolution = resolution;
+        CHECK(motor.setup(hw).ok());
+        const auto &timer = mock_hal::pwm_timers[0][0];
+        const uint32_t peak = resolution == MotorPwmResolution::Legacy ? 50U : 250U;
+        for (const auto direction : {Dir::CW, Dir::CCW})
+        {
+            const std::size_t active = direction == Dir::CW ? 0U : 1U;
+            uint32_t previous = 0;
+            double squares = 0.0;
+            double worst = 0.0;
+            CHECK(motor.coast().ok());
+            for (uint32_t count = 0; count <= 1023U; ++count)
+            {
+                if (count != 0U)
+                    CHECK(motor.drive(static_cast<int>(count), direction).ok());
+                delayMicroseconds(50);
+                const uint32_t expected = count == 1023U ? peak + 1U :
+                    std::min(peak - 1U, count * (peak + 1U) / 1023U);
+                CHECK(timer.active_compare[active] == expected);
+                CHECK(timer.active_compare[1U - active] == 0U);
+                const uint32_t high = timer.highTicksForCompare(timer.active_compare[active]);
+                CHECK(previous <= high && high <= 2U * peak);
+                previous = high;
+                CHECK(high == 2U * std::min(expected, peak));
+                const double error = 50.0 * high / peak - 100.0 * count / 1023.0;
+                worst = std::max(worst, std::abs(error));
+                squares += error * error;
+            }
+            CHECK(worst < (peak == 50U ? 2.0 : 0.4));
+            CHECK(std::sqrt(squares / 1024.0) < (peak == 50U ? 0.84 : 0.17));
+        }
+
+        CHECK(motor.coast().ok());
+        const int plateau_and_dip[] = {605, 609, 613, 617, 617, 612, 608, 612, 617, 617};
+        const uint32_t finer_steps[] = {148, 149, 150, 151, 151, 150, 149, 150, 151, 151};
+        for (std::size_t i = 0; i < sizeof(plateau_and_dip) / sizeof(plateau_and_dip[0]); ++i)
+        {
+            CHECK(motor.drive(plateau_and_dip[i], Dir::CW).ok());
+            delayMicroseconds(50);
+            CHECK(timer.active_compare[0] == (peak == 50U ? 30U : finer_steps[i]));
+        }
+    }
+}
+#endif
 
 void testFrequencyModeBoundariesAndResolutionFailure()
 {
@@ -2008,7 +2336,7 @@ void testPercentRangeAndOtherInputScales()
     checkPercentMatchesRaw(motor, Dir::CW, 101.0f, 65535);
 }
 
-void testEnFirstPwmSuppression()
+void testEnFirstPwmSuppression(MotorPwmResolution resolution)
 {
     using Kind = mock_hal::EventKind;
     bool modeled_release_violation = false;
@@ -2016,18 +2344,20 @@ void testEnFirstPwmSuppression()
     {
         for (const auto direction : {Dir::CW, Dir::CCW})
         {
-            for (uint32_t phase = 0; phase < 100U; phase += 5U)
+            for (uint32_t sample = 0; sample < 20U; ++sample)
             {
                 mock_hal::reset();
                 HBridgeMotor motor;
                 auto hw = hardware();
                 hw.counter = MCPWM_UP_DOWN_COUNTER;
+                hw.pwm_resolution = resolution;
                 CHECK(motor.setup(hw, behavior(FreewheelMode::HiZ),
                                   faultConfig(FaultAction::Coast), MotorCaptureConfig{}).ok());
                 mock_hal::observed_enable_pin = hw.en_pin;
                 CHECK(motor.drivePercent(duty, direction).ok());
                 delayMicroseconds(50);
                 auto &timer = mock_hal::pwm_timers[0][0];
+                const uint32_t phase = sample * timer.cycleTicks() / 20U;
                 timer.phase_ticks = phase;
                 const std::size_t route = direction == Dir::CW ? 0U : 1U;
                 const auto old_compare = timer.active_compare[route];
@@ -2040,7 +2370,7 @@ void testEnFirstPwmSuppression()
                 // an aperture guarantee, not a measured SDK latency.
                 uint32_t last_rise = 0;
                 unsigned rises = 0;
-                for (uint32_t elapsed = 1; elapsed <= 138U; ++elapsed)
+                for (uint32_t elapsed = 1; elapsed <= timer.cycleTicks() * 138U / 100U; ++elapsed)
                 {
                     if ((phase + elapsed) % timer.cycleTicks() == timer.cycleTicks() - old_compare)
                     {
@@ -2051,8 +2381,8 @@ void testEnFirstPwmSuppression()
                 modeled_release_violation |= rises > 1U && last_rise > timer.cycleTicks();
 
                 mock_hal::events.clear();
-                const bool stop = phase % 15U == 0U;
-                const bool fault = phase % 15U == 5U;
+                const bool stop = sample % 3U == 0U;
+                const bool fault = sample % 3U == 1U;
                 if (stop)
                     CHECK(motor.stop().ok());
                 else if (fault)
@@ -2081,6 +2411,7 @@ void testEnFirstPwmSuppression()
                     if (event.kind == Kind::Duty)
                     {
                         CHECK(en_low && disconnected == 2U);
+                        CHECK(event.value == 0.0f);
                         wrote_zero = true;
                     }
                 }
@@ -2150,6 +2481,170 @@ void testCoastRestoreWaitRetainsSuppression()
     mock_hal::invokeInterrupt(10);
     CHECK(motor.clearFault().ok());
     CHECK(motor.drivePercent(16.0f, Dir::CCW).ok());
+    CHECK(mock_hal::unsafe_routes == 0U);
+}
+
+enum class FreshDriveTransition
+{
+    Setup,
+    Coast,
+    Restart,
+    FaultRecovery,
+    RepeatedSetup,
+    FailedWrite,
+    Retune
+};
+
+void testFreshDriveEnablesBeforeCompareLatches(FreshDriveTransition transition)
+{
+    static int driven_pin;
+    static int opposite_pin;
+    static int enable_pin;
+    static unsigned channel;
+    static bool routed_compare_latched;
+    static bool opposite_quiet;
+    static bool enabled_at_latch;
+    for (const auto resolution : {MotorPwmResolution::Legacy,
+                                  MotorPwmResolution::CenterAligned20kHzHighResolution})
+    {
+#if !(CONFIG_IDF_TARGET_ESP32S3 && ESP_IDF_VERSION == ESP_IDF_VERSION_VAL(5, 5, 4))
+        if (resolution != MotorPwmResolution::Legacy)
+            continue;
+#endif
+        // The opt-in profile fixes frequency at 20 kHz.
+        if (transition == FreshDriveTransition::Retune && resolution != MotorPwmResolution::Legacy)
+            continue;
+        for (const auto direction : {Dir::CW, Dir::CCW})
+        {
+            mock_hal::reset();
+            HBridgeMotor motor;
+            auto hw = hardware();
+            hw.counter = MCPWM_UP_DOWN_COUNTER;
+            hw.pwm_freq_hz = 20000;
+            hw.pwm_resolution = resolution;
+            const auto options = behavior(FreewheelMode::HiZ);
+            const auto fault = faultConfig(FaultAction::Coast);
+            mock_hal::observed_enable_pin = hw.en_pin;
+            CHECK(motor.setup(hw, options, fault, MotorCaptureConfig{}).ok());
+
+            channel = direction == Dir::CW ? 0U : 1U;
+            driven_pin = channel == 0U ? hw.lpwm_pin : hw.rpwm_pin;
+            opposite_pin = channel == 0U ? hw.rpwm_pin : hw.lpwm_pin;
+            enable_pin = hw.en_pin;
+            if (transition != FreshDriveTransition::Setup)
+            {
+                CHECK(motor.drive(982, direction == Dir::CW ? Dir::CCW : Dir::CW).ok());
+                delayMicroseconds(50);
+            }
+            bool muted_after_failure = true;
+            switch (transition)
+            {
+            case FreshDriveTransition::Setup:
+                break;
+            case FreshDriveTransition::Coast:
+                CHECK(motor.coast().ok());
+                CHECK(mock_hal::pwm_routes.empty());
+                break;
+            case FreshDriveTransition::Restart:
+                CHECK(motor.stop().ok());
+                CHECK(motor.start().ok());
+                break;
+            case FreshDriveTransition::FaultRecovery:
+                mock_hal::pin_levels[fault.fault_gpio] = HIGH;
+                mock_hal::invokeInterrupt(fault.fault_gpio);
+                CHECK(motor.pollFaults().ok());
+                mock_hal::pin_levels[fault.fault_gpio] = LOW;
+                mock_hal::invokeInterrupt(fault.fault_gpio);
+                CHECK(motor.clearFault().ok());
+                break;
+            case FreshDriveTransition::RepeatedSetup:
+                CHECK(motor.setup(hw, options, fault, MotorCaptureConfig{}).ok());
+                break;
+            case FreshDriveTransition::FailedWrite:
+                CHECK(motor.coast().ok());
+                delayMicroseconds(50);
+                mock_hal::duty_results = {-1, ESP_OK, ESP_OK};
+                CHECK(motor.drive(1015, direction).error == MotorOperationError::HardwareWriteFailed);
+                CHECK(mock_hal::pin_levels.at(enable_pin) == LOW);
+                CHECK(mock_hal::pwm_timers[0][0].shadow_compare[channel] == 0U);
+                muted_after_failure = mock_hal::pwm_routes.empty();
+                break;
+            case FreshDriveTransition::Retune:
+                CHECK(motor.reconfigureFrequency(16000).ok());
+                break;
+            }
+
+            CHECK(mock_hal::pin_levels.at(enable_pin) == LOW);
+            routed_compare_latched = opposite_quiet = enabled_at_latch = false;
+            static void (*observe_compare)() = [] {
+                // A zero-staging write can occur first. Keep the observer
+                // armed until the nonzero compare for this request is staged.
+                const auto &timer = mock_hal::pwm_timers[0][0];
+                if (timer.highTicksForCompare(timer.shadow_compare[channel]) == 0U)
+                {
+                    mock_hal::duty_hook = observe_compare;
+                    return;
+                }
+                delayMicroseconds(125);
+                routed_compare_latched = mock_hal::pwm_routes.count(driven_pin) == 1U &&
+                                         timer.highTicksForCompare(timer.active_compare[channel]) != 0U;
+                opposite_quiet = mock_hal::pwm_routes.count(opposite_pin) == 1U &&
+                                 timer.highTicksForCompare(timer.active_compare[1U - channel]) == 0U;
+                enabled_at_latch = mock_hal::pin_levels.at(enable_pin) == HIGH;
+            };
+            mock_hal::duty_hook = observe_compare;
+            CHECK(motor.drive(1015, direction).ok());
+            CHECK(routed_compare_latched);
+            CHECK(enabled_at_latch);
+            CHECK(muted_after_failure);
+            CHECK(opposite_quiet);
+            CHECK(mock_hal::unsafe_routes == 0U);
+            CHECK(mock_hal::remaps_while_enabled == 0U);
+        }
+    }
+}
+
+void testFreshDriveInterruptionAndContainment()
+{
+    mock_hal::reset();
+    HBridgeMotor motor;
+    static HBridgeMotor *active_motor;
+    active_motor = &motor;
+    const auto hw = hardware();
+    CHECK(motor.setup(hw, behavior(FreewheelMode::HiZ),
+                      faultConfig(FaultAction::Coast), MotorCaptureConfig{}).ok());
+
+    // Supersede an initial admission while the state lock is released for
+    // the timer proof. Only the newer direction may become active.
+    mock_hal::pwm_wait_hook = [] {
+        CHECK(mock_hal::pwm_routes.empty());
+        CHECK(mock_hal::pin_levels.at(8) == LOW);
+        CHECK(active_motor->drive(500, Dir::CCW).ok());
+    };
+    CHECK(motor.drive(1015, Dir::CW).error == MotorOperationError::HardwareWriteFailed);
+    CHECK(motor.status().output_mode == MotorOutputMode::DriveCCW);
+    CHECK(mock_hal::duties[0][0][0] == 0.0f);
+    CHECK(mock_hal::pin_levels.at(hw.en_pin) == HIGH);
+
+    CHECK(motor.coast().ok());
+    mock_hal::duty_hook = [] {
+        CHECK(mock_hal::pin_levels.at(8) == HIGH);
+        // Even when best-effort cleanup writes fail, withdraw EN and take
+        // both pads away from the possibly active comparator.
+        delayMicroseconds(60);
+        mock_hal::duty_results = {-1, -1};
+        mock_hal::pin_levels[10] = HIGH;
+        mock_hal::invokeInterrupt(10);
+    };
+    CHECK(motor.drive(1015, Dir::CW).error == MotorOperationError::HardwareWriteFailed);
+    CHECK(mock_hal::pin_levels.at(hw.en_pin) == LOW);
+    CHECK(mock_hal::pwm_routes.empty());
+    CHECK(motor.drive(500, Dir::CCW).error == MotorOperationError::FaultActive);
+    CHECK(motor.pollFaults().ok());
+    mock_hal::pin_levels[10] = LOW;
+    mock_hal::invokeInterrupt(10);
+    CHECK(motor.clearFault().ok());
+    CHECK(motor.drive(500, Dir::CCW).ok());
     CHECK(mock_hal::unsafe_routes == 0U);
 }
 
@@ -2286,8 +2781,8 @@ void testReleasedMotorPins(bool with_enable)
         {
             HBridgeMotor motor;
             CHECK(motor.setup(hw).ok());
-            CHECK(!mock_hal::pin_pulls.at(hw.lpwm_pin).second);
-            CHECK(!mock_hal::pin_pulls.at(hw.rpwm_pin).second);
+            CHECK(mock_hal::pin_pulls.at(hw.lpwm_pin).second);
+            CHECK(mock_hal::pin_pulls.at(hw.rpwm_pin).second);
             CHECK(motor.drive(600, Dir::CW).ok());
             if (reuse)
             {
@@ -2297,7 +2792,7 @@ void testReleasedMotorPins(bool with_enable)
                 {
                     CHECK(mock_hal::pin_modes.at(hw.en_pin) == OUTPUT);
                     CHECK(mock_hal::pin_levels.at(hw.en_pin) == HIGH);
-                    CHECK(!mock_hal::pin_pulls.at(hw.en_pin).second);
+                    CHECK(mock_hal::pin_pulls.at(hw.en_pin).second);
                 }
             }
             CHECK(motor.stop().ok());
@@ -2308,7 +2803,7 @@ void testReleasedMotorPins(bool with_enable)
                 CHECK(mock_hal::pin_modes.at(pin) == OUTPUT);
                 CHECK(mock_hal::pin_levels.at(pin) == LOW);
                 CHECK(!mock_hal::pin_pulls.at(pin).first);
-                CHECK(!mock_hal::pin_pulls.at(pin).second);
+                CHECK(mock_hal::pin_pulls.at(pin).second);
                 CHECK(mock_hal::pwm_routes.count(pin) == 0);
             }
             HBridgeMotor contender;
@@ -2323,8 +2818,79 @@ void testReleasedMotorPins(bool with_enable)
             std::vector<int> released;
             for (const auto &event : mock_hal::events)
                 if (event.kind == mock_hal::EventKind::GpioInputRelease)
+                {
+                    CHECK(event.second == 1);
                     released.push_back(event.first);
+                }
             CHECK((released == std::vector<int>{hw.lpwm_pin, hw.rpwm_pin, hw.en_pin}));
+        }
+    }
+}
+
+void testBiasedReinitialization()
+{
+    using Kind = mock_hal::EventKind;
+    for (const auto before : {MotorPwmResolution::Legacy, MotorPwmResolution::CenterAligned20kHzHighResolution})
+    {
+        for (const auto after : {MotorPwmResolution::Legacy, MotorPwmResolution::CenterAligned20kHzHighResolution})
+        {
+#if !CONFIG_IDF_TARGET_ESP32S3 || ESP_IDF_VERSION != ESP_IDF_VERSION_VAL(5, 5, 4)
+            if (before != MotorPwmResolution::Legacy || after != MotorPwmResolution::Legacy)
+                continue;
+#endif
+            for (const int demand : {0, 1, -1, 2, 3})
+            {
+                mock_hal::reset();
+                auto hw = hardware();
+                hw.counter = MCPWM_UP_DOWN_COUNTER;
+                hw.pwm_resolution = before;
+                HBridgeMotor motor;
+                CHECK(motor.setup(hw).ok());
+                if (demand != 0)
+                    CHECK(motor.drive(600, demand < 0 ? Dir::CCW : Dir::CW).ok());
+                if (demand == 2)
+                    CHECK(motor.stop().ok());
+                if (demand == 3)
+                    CHECK(motor.coast().ok());
+                hw.pwm_resolution = after;
+                mock_hal::events.clear();
+                CHECK(motor.setup(hw).ok());
+                std::vector<int> biased;
+                std::vector<int> released;
+                bool latched_enable = false;
+                bool routed_enable = false;
+                for (const auto &event : mock_hal::events)
+                {
+                    if (event.kind == Kind::GpioPullDown)
+                        biased.push_back(event.first);
+                    if (event.kind == Kind::GpioInputRelease)
+                    {
+                        CHECK(event.second == 1);
+                        CHECK(std::find(biased.begin(), biased.end(), event.first) != biased.end());
+                        released.push_back(event.first);
+                    }
+                    if (event.kind == Kind::GpioLatch && event.first == hw.en_pin && event.second == LOW)
+                        latched_enable = true;
+                    if (event.kind == Kind::PwmMatrix && event.first == hw.en_pin)
+                    {
+                        CHECK(latched_enable);
+                        CHECK(event.second == SIG_GPIO_OUT_IDX);
+                        routed_enable = true;
+                    }
+                    if (event.kind == Kind::PinMode && event.first == hw.en_pin)
+                    {
+                        CHECK(routed_enable);
+                        CHECK(event.second == (OUTPUT | PULLDOWN));
+                    }
+                    CHECK(event.kind != Kind::DigitalWrite || event.first != hw.en_pin || event.second == LOW);
+                }
+                CHECK((released == std::vector<int>{hw.lpwm_pin, hw.rpwm_pin, hw.en_pin}));
+                CHECK(mock_hal::pin_levels.at(hw.en_pin) == LOW);
+                CHECK(mock_hal::pwm_timers[0][0].active_compare[0] == 0U);
+                CHECK(mock_hal::pwm_timers[0][0].active_compare[1] == 0U);
+                CHECK(mock_hal::unsafe_routes == 0U);
+                CHECK(motor.drive(600, Dir::CCW).ok());
+            }
         }
     }
 }
@@ -2669,6 +3235,15 @@ int main()
         {"stale dither callback cannot overwrite drive", testStaleDitherCallbackCannotOverwriteDrive},
         {"stale dither scheduling preserves newer diagnostics", testStaleDitherSchedulingPreservesNewerDiagnostics},
         {"repeated setup containment failures take precedence", testRepeatedSetupContainmentFailuresTakePrecedence},
+        {"malformed software fault policy is rejected", testRejectsMalformedActiveFaultAction},
+        {"malformed direction does not publish drive", testRejectsMalformedDirection},
+        {"malformed freewheel mode keeps the current policy", testRejectsMalformedFreewheel},
+        {"initial dither phase failure contains and can retry", testFirstDitherPhaseFailureAndRetry},
+        {"failed drive diagnostics distinguish demand and hardware", testFailedDriveDiagnosticsDistinguishDemandFromOutput},
+        {"superseded dither write failure preserves newer drive", testSupersededDitherWriteFailurePreservesNewerDrive},
+        {"active strength changes restart dither only once", testStrengthChangeRestartsDitherOnce},
+        {"malformed configuration never initializes hardware", testMalformedConfigurationBeforePeripheralInitialization},
+        {"direct reversal hides the old active compare", testDirectReversalHidesThePreviousActiveCompare},
         {"dither write failure terminates and contains", testDitherWriteFailureTerminatesAndContains},
         {"dither timer failure terminates and contains", testDitherTimerFailureTerminatesAndContains},
         {"superseded dither timer failure preserves newer drive", testSupersededDitherTimerFailurePreservesNewerDrive},
@@ -2682,6 +3257,12 @@ int main()
         {"invalid and failed hardware fault setup fails safe", testInvalidAndFailedHardwareFaultSetupFailsSafe},
         {"commissioning output API disabled by default", testCommissioningOutputApiIsDisabledByDefault},
         {"center-aligned waveform frequency and safety", testCenterAlignedWaveformUsesRequestedFrequency},
+        {"high-resolution setup validation and timer ownership", testHighResolutionConfiguration},
+#if CONFIG_IDF_TARGET_ESP32S3 && ESP_IDF_VERSION == ESP_IDF_VERSION_VAL(5, 5, 4)
+        {"center-aligned logical transfer and fine duty steps", testCenterAlignedTransfer},
+        {"high-resolution EN-first suppression and quiet restore",
+         [] { testEnFirstPwmSuppression(MotorPwmResolution::CenterAligned20kHzHighResolution); }},
+#endif
         {"frequency boundaries, modes and resolution failure", testFrequencyModeBoundariesAndResolutionFailure},
         {"low-frequency reuse waits and retains ownership on timeout", testImmediateLowFrequencySetupAndReuse},
         {"retune isolates pending and active compares", testRetuneSeparatesActiveAndPendingOutput},
@@ -2689,8 +3270,24 @@ int main()
         {"counter modes and modeled electrical endpoints", testCounterModesAndElectricalEndpointsInModel},
         {"500 kHz percentage midpoint and raw equivalence", testPercentMidpointAndRawEquivalence},
         {"percentage range and input scales", testPercentRangeAndOtherInputScales},
-        {"EN-first pad suppression and quiet restore across PWM phases", testEnFirstPwmSuppression},
+        {"EN-first pad suppression and quiet restore across PWM phases",
+         [] { testEnFirstPwmSuppression(MotorPwmResolution::Legacy); }},
         {"coast restore stays suppressed during timeout and fault", testCoastRestoreWaitRetainsSuppression},
+        {"fresh drive after setup enables before a routed compare can latch",
+         [] { testFreshDriveEnablesBeforeCompareLatches(FreshDriveTransition::Setup); }},
+        {"fresh drive after failed write enables before a routed compare can latch",
+         [] { testFreshDriveEnablesBeforeCompareLatches(FreshDriveTransition::FailedWrite); }},
+        {"fresh drive after coast enables before a routed compare can latch",
+         [] { testFreshDriveEnablesBeforeCompareLatches(FreshDriveTransition::Coast); }},
+        {"fresh drive after STOP/start enables before a routed compare can latch",
+         [] { testFreshDriveEnablesBeforeCompareLatches(FreshDriveTransition::Restart); }},
+        {"fresh drive after fault recovery enables before a routed compare can latch",
+         [] { testFreshDriveEnablesBeforeCompareLatches(FreshDriveTransition::FaultRecovery); }},
+        {"fresh drive after repeated setup enables before a routed compare can latch",
+         [] { testFreshDriveEnablesBeforeCompareLatches(FreshDriveTransition::RepeatedSetup); }},
+        {"fresh drive after retune enables before a routed compare can latch",
+         [] { testFreshDriveEnablesBeforeCompareLatches(FreshDriveTransition::Retune); }},
+        {"fresh admission contains faults and respects a superseding drive", testFreshDriveInterruptionAndContainment},
         {"coast restores only its owned routes across counter modes", testCoastRestoresOwnedRoutes},
         {"exact duty endpoints across stop and restart", testExactDutyEndpointsAcrossStopAndRestart},
         {"failed GPIO isolation retains uncertain ownership", testFailedIsolationNeverClaimsDisabledOrReleasesOwnership},
@@ -2700,6 +3297,7 @@ int main()
         {"EN-equipped stop, destruction and GPIO reuse", [] { testReleasedMotorPins(true); }},
         {"EN-less stop, destruction and GPIO reuse", [] { testReleasedMotorPins(false); }},
         {"failed motor pin teardown retains and recovers ownership", testFailedTeardownRetainsOwnedPins},
+        {"reinitialization preserves low bias and waits for fresh demand", testBiasedReinitialization},
         {"resource ownership and mapping", testResourceOwnershipAndMapping},
         {"hardware fault unit and pin isolation", testHardwareFaultUnitIsolationAndPins},
         {"recovery barriers and assertions", testRecoveryFailuresAndNewAssertions},

@@ -83,7 +83,7 @@ class Trace:
                     f"Unexpected startup UART record {line!r}")
         raise ValueError("No fixture identity")
 
-    def window(self, name, identifier):
+    def window(self, name, identifier, *, order_latches=False):
         line = self.line()
         fields = line.split()
         require(len(fields) == 14 and fields[:3] == ["WINDOW", name, str(identifier)],
@@ -107,6 +107,11 @@ class Trace:
         # edges and an independent PCNT rise count for every input.
         for i, events in enumerate(channel):
             require(len(events) == 2 * rises[i], f"{name} {identifier} count mismatch on {i}")
+            if order_latches and events:
+                # Split capture latches can be serviced in channel order even
+                # when the actual edges arrived in the opposite order.
+                origin = events[0][0]
+                events.sort(key=lambda edge: ticks_between(edge[0], origin))
             for j, (tick, rising) in enumerate(events):
                 require(rising == (1 - j % 2), f"{name} {identifier} lost or inverted edge on {i}")
                 if j:
@@ -119,7 +124,7 @@ def ticks_between(a, b):
     return ((a - b + (1 << 31)) & TICK_MASK) - (1 << 31)
 
 
-def score(case, window):
+def score(case, window, half_period=50):
     pwm = window.channel[case.route]
     require(not window.channel[1 - case.route], f"Case {case.id} inactive PWM route toggled")
     enable = window.channel[2]
@@ -139,7 +144,7 @@ def score(case, window):
     complete = [(ticks_between(pwm[i + 1][0], pwm[i][0]), ticks_between(pwm[i + 1][0], off))
                 for i in range(0, len(pwm), 2)]
     width = [length for length, falling in complete if falling < -PERIOD]
-    nominal_width = {15: 560, 40: 1600}[case.duty]
+    nominal_width = {50: {15: 560, 40: 1600}, 250: {15: 592, 40: 1600}}[half_period][case.duty]
     require(len(width) >= 4 and all(abs(value - nominal_width) <= 8 for value in width),
             f"Case {case.id} unexpected measured pulse widths: {width!r}")
     phase = (-before[-1]) % PERIOD
@@ -151,6 +156,7 @@ def score(case, window):
         "measured_percent": 100 * mean(width) / mean(carrier), "phase_bin": phase // 500,
         "phase_ticks": phase, "enable_fall_ticks": off, "request_us": window.request_us,
         "return_us": window.returned_us, "post_enable_rises": after, "final_fall_ticks": final_fall,
+        "first_pwm_after_enable_us": ticks_between(pwm[0][0], on) * 1_000_000 / CLOCK,
         "high_at_enable_fall": any(ticks_between(pwm[i][0], off) < 0 <= falling
                                   for i, (_, falling) in zip(range(0, len(pwm), 2), complete)),
     }
@@ -161,8 +167,7 @@ def quiet(window, label):
             f"{label} was not quiet")
 
 
-def qualify(connection, raw, elf, record):
-    trace = Trace(connection, raw)
+def preflight(trace, elf):
     trace.identity(elf)
     for index, (output, input_pin) in enumerate(PINS):
         trace.expect(f"INIT {index} {output} {input_pin} 0 0 0 0 0 0 1 0")
@@ -180,21 +185,26 @@ def qualify(connection, raw, elf, record):
     trace.expect("MOTOR 0 1")
     quiet(trace.window("preflight", 0), "motor preflight")
     trace.expect("READY")
+
+
+def shutdown_cases(trace, record, half_period=50, *, recovery_timing=False):
     results = []
     for case in cases():
-        connection.write(case.command())
+        trace.connection.write(case.command())
         trace.expect(f"ROUTE {case.route} 0 0 0")
-        row = score(case, trace.window("shutdown", case.id))
+        row = score(case, trace.window("shutdown", case.id, order_latches=half_period == 250), half_period)
+        row["half_period"] = half_period
         trace.expect("RECOVER")
-        connection.write(b"recover\n")
+        trace.connection.write(b"recover\n")
         quiet(trace.window("recovery", case.id), "recovery without fresh drive")
+        if recovery_timing:
+            elapsed = re.fullmatch(r"RECOVERY_US (\d+)", trace.line())
+            require(elapsed is not None, "Missing recovery timing")
+            row["recovery_us"] = int(elapsed[1])
         trace.expect("READY")
         results.append(row)
         record.write(json.dumps(row) + "\n")
         record.flush()
-    connection.write(b"finish\n")
-    quiet(trace.window("final", len(results)), "final inactive state")
-    trace.expect("DONE")
     for duty in (15, 40):
         for operation in KINDS:
             cohort = [row for row in results if row["route"] == 0 and
@@ -208,6 +218,9 @@ def qualify(connection, raw, elf, record):
         "max_post_enable_rises": max(len(row["post_enable_rises"]) for row in results),
         "worst_aperture_us": max(max(row["post_enable_rises"], default=0) for row in results) / 80,
         "last_fall_us": max(row["final_fall_ticks"] for row in results) / 80,
+        "first_pwm_after_enable_us": [min(row["first_pwm_after_enable_us"] for row in results),
+                                      max(row["first_pwm_after_enable_us"] for row in results)],
+        "max_recovery_us": max((row["recovery_us"] for row in results if "recovery_us" in row), default=None),
         "frequency_range_hz": [min(row["measured_hz"] for row in results),
                                max(row["measured_hz"] for row in results)],
         "duty_range_percent": {duty: [
@@ -215,6 +228,16 @@ def qualify(connection, raw, elf, record):
             max(row["measured_percent"] for row in results if row["command_percent"] == duty),
         ] for duty in (15, 40)},
     }
+
+
+def qualify(connection, raw, elf, record):
+    trace = Trace(connection, raw)
+    preflight(trace, elf)
+    summary = shutdown_cases(trace, record)
+    connection.write(b"finish\n")
+    quiet(trace.window("final", summary["transitions"]), "final inactive state")
+    trace.expect("DONE")
+    return summary
 
 
 def verify_bundle(bundle, expected_profile):

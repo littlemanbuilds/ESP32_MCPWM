@@ -421,16 +421,14 @@ class HBridgeMotor : public IMotorDriver
     /// @brief Stop dither timing and invalidate all callbacks from older generations.
     void stopSoftBrake() noexcept;
 
-    /// @brief Terminate failed dither work and publish contained or uncertain output truth.
-    void containFailedDither() noexcept;
-
     /**
-     * @brief Contain and publish an authoritative dither timer failure.
+     * @brief Contain and publish an authoritative dither phase or timer failure.
      *
-     * @param sequence Dither generation that encountered the timer failure.
-     * @return Timer failure while authoritative, otherwise stale/cancelled.
+     * @param sequence Dither generation that encountered the failure.
+     * @param error Error to publish for the current dither generation.
+     * @return True when the failed generation still owns the outcome.
      */
-    TimerCommandResult containDitherTimerFailure(uint32_t sequence) noexcept;
+    bool containDitherFailure(uint32_t sequence, MotorOperationError error) noexcept;
 
     /// @brief Recompute brake/coast durations from configured frequency and strength.
     ///
@@ -451,10 +449,11 @@ class HBridgeMotor : public IMotorDriver
      * @param a_percent A-channel duty in percent.
      * @param b_percent B-channel duty in percent.
      * @param suppress_pwm Disconnect the owned pads before writing compare values.
+     * @param fresh_drive Assert EN before the single-route compare after a verified quiet restore.
      * @return Commit, stale-generation, or hardware-failure outcome.
      */
     OutputCommitResult writeHardwareOutput(uint32_t sequence, bool enable, float a_percent, float b_percent,
-                                           bool suppress_pwm = false) noexcept;
+                                           bool suppress_pwm = false, bool fresh_drive = false) noexcept;
 
     /**
      * @brief Publish and synchronously commit one hardware output request.
@@ -700,6 +699,7 @@ class HBridgeMotor : public IMotorDriver
     mcpwm_io_signals_t mcpwm_sig_r_{MCPWM0B};  ///< Peripheral signal routed to RPWM.
 
     int pwm_freq_hz_{20000};                              ///< Last successfully configured drive frequency in Hz.
+    uint32_t pwm_timer_hz_{1000000U};                    ///< Effective hardware timer clock selected at setup.
     int input_max_{1023};                                 ///< Maximum accepted logical drive/brake request.
     float percent_per_count_{0.0f};                       ///< Logical-input to duty-percent conversion factor.
     uint32_t min_phase_us_{50};                           ///< Minimum requested dither phase duration in microseconds.

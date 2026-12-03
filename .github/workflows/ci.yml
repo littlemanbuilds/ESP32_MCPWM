@@ -30,6 +30,7 @@ jobs:
       matrix:
         env:
           - esp32-s3-devkitc-1
+          - esp32-s3-arduino-2
     steps:
       - uses: actions/checkout@v5
 
@@ -44,8 +45,14 @@ jobs:
         run: pio ci --project-conf platformio.ini --lib=. -e "${{ matrix.env }}" test/compile_smoke/compile_smoke.ino
 
   examples:
-    name: ESP32-S3 public examples
+    name: Public examples / ${{ matrix.env }}
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        env:
+          - esp32-s3-devkitc-1
+          - esp32-s3-arduino-2
     steps:
       - uses: actions/checkout@v5
 
@@ -59,5 +66,5 @@ jobs:
       - name: Compile all public ESP32-S3 examples
         run: |
           for example in examples/*/*.ino; do
-            pio ci --project-conf platformio.ini --lib=. -e esp32-s3-devkitc-1 "$example"
+            pio ci --project-conf platformio.ini --lib=. -e "${{ matrix.env }}" "$example"
           done

@@ -23,6 +23,7 @@ std::array<std::array<bool, 3>, 2> running{};
 std::array<std::array<PwmTimer, 3>, 2> pwm_timers{};
 std::unordered_map<int, std::pair<mcpwm_unit_t, mcpwm_io_signals_t>> pwm_routes;
 unsigned live_period_writes = 0;
+std::array<uint32_t, 2> group_dividers{16U, 16U};
 unsigned active_reinitializations = 0;
 unsigned unsafe_routes = 0;
 unsigned remaps_while_enabled = 0;
@@ -55,5 +56,6 @@ esp_err_t timer_start_result = ESP_OK;
 void (*fault_mode_hook)() = nullptr;
 void (*start_hook)() = nullptr;
 void (*duty_hook)() = nullptr;
+void (*critical_exit_hook)() = nullptr;
 void (*timer_start_hook)() = nullptr;
 } // namespace mock_hal

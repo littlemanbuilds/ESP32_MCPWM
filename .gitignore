@@ -44,3 +44,7 @@ coverage/
 # Local release archives
 *.zip
 *.ZIP
+
+# Python runner caches
+__pycache__/
+*.py[cod]

@@ -5,6 +5,7 @@ Motor	KEYWORD1
 HBridgeMotor	KEYWORD1
 IMotorDriver	KEYWORD1
 MotorMCPWMConfig	KEYWORD1
+MotorPwmResolution	KEYWORD1
 MotorBehaviorConfig	KEYWORD1
 MotorSafetyConfig	KEYWORD1
 MotorHardwareFaultConfig	KEYWORD1

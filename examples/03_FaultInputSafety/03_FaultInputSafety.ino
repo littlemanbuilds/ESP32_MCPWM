@@ -12,7 +12,9 @@
  * GPIO 4 -> LPWM, GPIO 5 -> RPWM, GPIO 6 -> EN, and common GND.
  * GPIO 7 is the active-low software fault observer. For a low-current bench
  * test, connect GPIO 7 to GND with a pushbutton. This path requires pollFaults()
- * and is not a hardware emergency stop. Do not use a motor power wire here.
+ * and responds on the application task's schedule. Observe the pins first
+ * with the bridge disconnected. Use independent emergency inhibition for
+ * powered operation.
  */
 
 #include <ESP32_MCPWM.h>
@@ -53,20 +55,11 @@ void setup()
     }
 
     const MotorOperationResult poll_result = motor.pollFaults();
-    if (!poll_result.ok() || motor.hasFault())
-    {
-        recovery_required = true;
-    }
-    else
-    {
-        const MotorOperationResult drive_result = motor.drivePercent(30, Dir::CW);
-        drive_armed = drive_result.ok();
-        recovery_required = !drive_armed;
-        if (drive_armed)
-            Serial.println("Motor running at 30%. Ground GPIO 7 to assert the fault.");
-        else
-            Serial.println("Initial drive failed. Recovery is required.");
-    }
+    recovery_required = !poll_result.ok() || motor.hasFault();
+    if (!poll_result.ok() && !motor.disableOutputs().ok())
+        Serial.println("Initial fault containment failed. Use independent inhibition.");
+    if (!recovery_required)
+        Serial.println("Outputs idle. Send d for the first drive. Ground GPIO 7 to assert a fault.");
 }
 
 // ---- Main loop ---- //
@@ -79,6 +72,8 @@ void loop()
     {
         recovery_required = true;
         drive_armed = false;
+        if (!poll_result.ok() && !motor.disableOutputs().ok())
+            Serial.println("Fault containment failed. Use independent inhibition.");
     }
 
     if (recovery_required && !fault_reported)
@@ -116,11 +111,13 @@ void loop()
                 else
                 {
                     recovery_required = true;
-                    Serial.println("Drive failed. Recovery is required.");
+                    if (!motor.disableOutputs().ok())
+                        Serial.println("Disable failed. Use independent inhibition.");
+                    Serial.println("Drive failed. Send c for recovery before sending d again.");
                 }
             }
         }
     }
 
-    delay(10); // Keeps deferred fault response prompt without busy-waiting.
+    delay(10); // Polling and scheduler delays both contribute to response time.
 }

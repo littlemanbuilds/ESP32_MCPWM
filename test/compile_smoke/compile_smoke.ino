@@ -16,6 +16,11 @@ Motor motor;
 
 void setup()
 {
+#if CONFIG_IDF_TARGET_ESP32S3
+    hardware.counter = MCPWM_UP_DOWN_COUNTER;
+    hardware.pwm_freq_hz = 20000;
+    hardware.pwm_resolution = MotorPwmResolution::CenterAligned20kHzHighResolution;
+#endif
     const MotorSetupResult result = motor.setup(hardware);
     if (result.ok())
         (void)motor.coast();

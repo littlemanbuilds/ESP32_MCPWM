@@ -4,6 +4,30 @@ All notable changes to ESP32_MCPWM are documented here.
 
 ## [Unreleased]
 
+## [2.2.0] - 2026-12-04
+
+### Added
+
+- Opt-in 10 MHz timer for 20 kHz center-aligned PWM on ESP32-S3 with ESP-IDF
+  4.4.7 or 5.5.4. The programmed half-cycle increases from 50 to 250 counts.
+- Exhaustive logical-duty tests and isolated GPIO qualification tooling for
+  fine duty steps, timer sharing and shutdown.
+
+### Fixed
+
+- Establish low GPIO bias before releasing PWM and EN drive. Reacquire EN with
+  the GPIO latch low and the peripheral route disconnected.
+- Prove both PWM routes quiet on ordinary EN-controlled single-route admission
+  and direct reversal. Assert EN before publishing the fresh comparator.
+- Reject invalid directions, freewheel selections and malformed active options.
+  Use disable containment if a software-fault action is internally invalid.
+- Contain failed initial and deferred dither phases without overwriting newer
+  commands, and apply an active strength change in one restart.
+- Check consequential operation results in the examples and distinguish fresh
+  capture intervals from retained values.
+- Validate the mixed-timer route record and independently count falling edges
+  in fine-duty waveform windows.
+
 ## [2.1.2] - 2026-11-24
 
 ### Fixed

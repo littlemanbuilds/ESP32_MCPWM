@@ -9,10 +9,10 @@
  * @copyright Copyright (c) 2026 Little Man Builds
  *
  * Wiring (ESP32-S3 DevKitC-1):
- * GPIO 4 -> LPWM, GPIO 5 -> RPWM, GPIO 6 -> EN, and common GND.
- * Dither brake alternates short brake and coast phases. With Hi-Z coast,
- * EN is low during coast. Confirm the module truth table and brake current on
- * the bench before using hard or dither braking on a loaded mechanism.
+ * Observe GPIO 4 (LPWM), 5 (RPWM) and 6 (EN) with a logic analyser and
+ * common ground. Leave the motor, bridge and external power disconnected.
+ * This sequence shows electrical commands. A powered brake test needs
+ * separate validation of the bridge, load and regenerated energy.
  */
 
 #include <ESP32_MCPWM.h>
@@ -33,9 +33,23 @@ Motor motor;
 
 // ---- Helpers ---- //
 
-void runMotor()
+// End the demonstration before issuing any further output request.
+void requireSuccess(MotorOperationResult operation)
 {
-    motor.drivePercent(60, Dir::CW);
+    if (operation.ok())
+        return;
+
+    Serial.print("Operation failed. Error code ");
+    Serial.println(static_cast<int>(operation.error));
+    if (!motor.disableOutputs().ok())
+        Serial.println("Disable failed. Use the independent hardware inhibit.");
+    while (true)
+        delay(1000);
+}
+
+void showDrive()
+{
+    requireSuccess(motor.drivePercent(60, Dir::CW));
     delay(2000);
 }
 
@@ -59,23 +73,28 @@ void setup()
 void loop()
 {
     Serial.println("Hi-Z coast: EN goes low.");
-    runMotor();
-    motor.applyFreewheel(FreewheelMode::HiZ);
+    showDrive();
+    requireSuccess(motor.applyFreewheel(FreewheelMode::HiZ));
     delay(2500);
 
     Serial.println("Hard brake: both bridge inputs are asserted.");
-    runMotor();
-    motor.setHardBrake();
+    showDrive();
+    requireSuccess(motor.setHardBrake());
     delay(1000);
-    motor.coast();
+    requireSuccess(motor.coast());
     delay(1500);
 
-    Serial.println("Dither brake at about 8% strength.");
-    runMotor();
-    motor.softBrakeNow(static_cast<uint16_t>(motor.getMaxPwmInput() * 8 / 100));
+    // Strength selects the brake share of each cycle. Minimum phase times
+    // can limit the resulting share, especially near the two endpoints.
+    Serial.println("Dither brake at about 8% of the phase cycle.");
+    showDrive();
+    requireSuccess(motor.softBrakeNow(static_cast<uint16_t>(motor.getMaxPwmInput() * 8 / 100)));
     delay(2500);
 
-    Serial.println("Zero dither: ordinary Hi-Z coast, with no timer running.");
-    motor.softBrakeNow(0);
+    Serial.println("Zero dither: Hi-Z coast with no scheduled brake phase.");
+    requireSuccess(motor.softBrakeNow(0));
     delay(2500);
+    requireSuccess(motor.disableOutputs());
+    while (true)
+        delay(1000);
 }

@@ -38,6 +38,13 @@
 
 // ---- Core hardware configuration ---- //
 
+/// @brief Setup-time selection of the physical PWM timer configuration.
+enum class MotorPwmResolution : uint8_t
+{
+    Legacy,        ///< Use the default timer clock for the selected alignment.
+    CenterAligned20kHzHighResolution ///< Use 10 MHz and 250 counts per half-cycle on ESP32-S3.
+};
+
 /**
  * @brief Hardware configuration for an MCPWM-driven H-bridge motor.
  *
@@ -64,6 +71,9 @@ struct MotorMCPWMConfig
     mcpwm_deadtime_type_t deadtime_type = MCPWM_ACTIVE_HIGH_COMPLIMENT_MODE; ///< Dead-time mode.
     uint32_t deadtime_red_ns = 500;                                          ///< Legacy RED count 0..65535 passed unchanged; suffix retained for compatibility.
     uint32_t deadtime_fed_ns = 500;                                          ///< Legacy FED count 0..65535 passed unchanged; suffix retained for compatibility.
+
+    /// @brief Optional finer physical duty steps for center-aligned 20 kHz on ESP32-S3.
+    MotorPwmResolution pwm_resolution = MotorPwmResolution::Legacy;
 
     /// @brief Construct an unassigned hardware configuration.
     MotorMCPWMConfig() = default;
@@ -121,11 +131,11 @@ using FaultCallback = void (*)(bool active, void *ctx);
 enum class MotorSetupError : uint8_t
 {
     None,                          ///< Setup completed successfully.
-    Unsupported,                   ///< Requested optional setup capability is not implemented.
+    Unsupported,                   ///< Optional capability or active configuration is unsupported.
     ContainmentFailed,             ///< Existing/partial hardware could not be safely contained.
     InvalidPwmPin,                 ///< LPWM or RPWM is not a usable output pin.
     DuplicatePwmPin,               ///< LPWM and RPWM use the same pin.
-    PinConflict,                   ///< Optional pins conflict with another configured pin.
+    PinConflict,                   ///< Optional pin is invalid or conflicts with another configured pin.
     InvalidPwmFrequency,           ///< Drive PWM frequency or counter mode is unsupported.
     InvalidInputRange,             ///< Logical PWM input range is invalid.
     InvalidDitherConfig,           ///< Dither timing cannot form a valid period.
@@ -136,7 +146,7 @@ enum class MotorSetupError : uint8_t
     TimerInitFailed,               ///< Soft-brake timer creation failed.
     InvalidTimerSignals,           ///< Unit/timer bounds or A/B signal routing is invalid.
     ResourceConflict,              ///< Another instance owns overlapping peripheral resources or pins.
-    InvalidDeadtime                ///< Legacy RED/FED count exceeds the 16-bit register range.
+    InvalidDeadtime                ///< Legacy dead-time mode or RED/FED count is outside its supported range.
 };
 
 /**
@@ -224,7 +234,7 @@ struct MotorOperationResult
 {
     MotorOperation operation = MotorOperation::None;       ///< Operation that was requested.
     MotorOperationError error = MotorOperationError::None; ///< Detailed result.
-    bool changed = false;                                  ///< True when public semantic/output state changed.
+    bool changed = false;                                  ///< Reported operation state change; false on failure does not establish unchanged outputs.
     uint32_t sequence = 0;                                 ///< Monotonic successful-command sequence.
 
     /// @brief Construct an unchanged successful result for no recorded operation.
@@ -235,7 +245,7 @@ struct MotorOperationResult
      *
      * @param op Operation that was attempted.
      * @param op_error Primary operation diagnosis.
-     * @param did_change True only when public semantic/output state changed.
+     * @param did_change Operation-reported state change; false on failure is not an output readback.
      * @param op_sequence Current successful-operation sequence.
      */
     constexpr MotorOperationResult(MotorOperation op, MotorOperationError op_error, bool did_change,
@@ -432,7 +442,10 @@ enum class Dir : uint8_t
 };
 
 /**
- * @brief Semantic output state last successfully requested by the driver.
+ * @brief Last successfully established semantic output mode or explicit containment status.
+ *
+ * A failed drive can retain the previous semantic mode after withdrawing EN.
+ * Check the operation result and available status/readback fields for the outcome.
  */
 enum class MotorOutputMode : uint8_t
 {
@@ -612,24 +625,25 @@ class IMotorDriver
      *
      * @param speed Positive logical drive demand; HBridgeMotor clamps values above getMaxPwmInput().
      * @param dir Requested motor direction.
-     * @return Drive result; nonpositive demand is rejected as InvalidCommand.
+     * @return Drive result; nonpositive demand or an invalid direction is rejected as InvalidCommand.
      */
     virtual MotorOperationResult setSpeed(int speed, Dir dir) noexcept
     {
-        return (speed <= 0) ? MotorOperationResult{MotorOperation::Drive, MotorOperationError::InvalidCommand, false, 0}
-                            : drive(speed, dir);
+        if (speed <= 0 || (dir != Dir::CW && dir != Dir::CCW))
+            return {MotorOperation::Drive, MotorOperationError::InvalidCommand, false, 0};
+        return drive(speed, dir);
     }
 
     /// @brief Compatibility percentage API; zero is rejected in v2.
     ///
     /// @param percent Positive drive percentage; HBridgeMotor clamps finite values above 100.
     /// @param dir Requested motor direction.
-    /// @return Drive result; nonpositive or nonfinite demand is rejected by HBridgeMotor.
+    /// @return Drive result; nonpositive demand or an invalid direction is rejected as InvalidCommand.
     virtual MotorOperationResult setSpeedPercent(float percent, Dir dir) noexcept
     {
-        return (percent <= 0.0f)
-                   ? MotorOperationResult{MotorOperation::Drive, MotorOperationError::InvalidCommand, false, 0}
-                   : drivePercent(percent, dir);
+        if (percent <= 0.0f || (dir != Dir::CW && dir != Dir::CCW))
+            return {MotorOperation::Drive, MotorOperationError::InvalidCommand, false, 0};
+        return drivePercent(percent, dir);
     }
 
     /// @brief Enter the configured explicit coast/freewheel state.
@@ -810,10 +824,10 @@ class IMotorDriver
      * @brief Utility to invert direction.
      *
      * @param d Input direction.
-     * @return Opposite direction.
+     * @return Opposite valid direction; an unrecognized input is returned for validation by the caller.
      */
     static Dir changeDir(Dir d) noexcept
     {
-        return (d == Dir::CW) ? Dir::CCW : Dir::CW;
+        return d == Dir::CW ? Dir::CCW : (d == Dir::CCW ? Dir::CW : d);
     }
 };

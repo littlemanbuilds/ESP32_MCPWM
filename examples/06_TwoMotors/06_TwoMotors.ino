@@ -30,10 +30,35 @@ const Dir RIGHT_FORWARD = Dir::CW;
 
 // ---- Helpers ---- //
 
+void stopDemonstration()
+{
+    const bool left_stopped = !left_motor.isSetupComplete() || left_motor.disableOutputs().ok();
+    const bool right_stopped = !right_motor.isSetupComplete() || right_motor.disableOutputs().ok();
+    if (!left_stopped || !right_stopped)
+        Serial.println("Disable failed. Use the independent hardware inhibit.");
+    while (true)
+        delay(1000);
+}
+
+void driveBoth(float percent, Dir left, Dir right)
+{
+    // Do not admit the second drive if the first fails.
+    if (!left_motor.drivePercent(percent, left).ok() || !right_motor.drivePercent(percent, right).ok())
+    {
+        Serial.println("Drive failed. Stopping both instances.");
+        stopDemonstration();
+    }
+}
+
 void coastBoth()
 {
-    left_motor.coast();
-    right_motor.coast();
+    const MotorOperationResult left_result = left_motor.coast();
+    const MotorOperationResult right_result = right_motor.coast();
+    if (!left_result.ok() || !right_result.ok())
+    {
+        Serial.println("Coast failed. Stopping both instances.");
+        stopDemonstration();
+    }
     delay(1000);
 }
 
@@ -42,14 +67,11 @@ void coastBoth()
 void setup()
 {
     Serial.begin(115200);
-    const MotorSetupResult left_setup = left_motor.setup(left_hardware);
-    const MotorSetupResult right_setup = right_motor.setup(right_hardware);
-
-    if (!left_setup.ok() || !right_setup.ok())
+    // Configure both timers in the shared group before sending either drive.
+    if (!left_motor.setup(left_hardware).ok() || !right_motor.setup(right_hardware).ok())
     {
-        Serial.println("Motor setup failed. Check both pin and timer configurations.");
-        while (true)
-            delay(1000);
+        Serial.println("Setup failed. Check both pin and timer configurations.");
+        stopDemonstration();
     }
 }
 
@@ -58,20 +80,17 @@ void setup()
 void loop()
 {
     Serial.println("Forward.");
-    left_motor.drivePercent(50, LEFT_FORWARD);
-    right_motor.drivePercent(50, RIGHT_FORWARD);
+    driveBoth(50, LEFT_FORWARD, RIGHT_FORWARD);
     delay(2000);
     coastBoth();
 
     Serial.println("Reverse.");
-    left_motor.drivePercent(50, IMotorDriver::changeDir(LEFT_FORWARD));
-    right_motor.drivePercent(50, IMotorDriver::changeDir(RIGHT_FORWARD));
+    driveBoth(50, IMotorDriver::changeDir(LEFT_FORWARD), IMotorDriver::changeDir(RIGHT_FORWARD));
     delay(2000);
     coastBoth();
 
     Serial.println("Turn left in place.");
-    left_motor.drivePercent(40, IMotorDriver::changeDir(LEFT_FORWARD));
-    right_motor.drivePercent(40, RIGHT_FORWARD);
+    driveBoth(40, IMotorDriver::changeDir(LEFT_FORWARD), RIGHT_FORWARD);
     delay(1500);
     coastBoth();
 }

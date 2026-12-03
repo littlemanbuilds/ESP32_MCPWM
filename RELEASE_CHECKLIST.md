@@ -1,24 +1,24 @@
 # ESP32_MCPWM release checklist
 
-Target release **2.1.2**. Proposed publication **2026-11-24**. Confirm the date before final commit qualification and requalify the metadata if the publication date changes.
+Target release **2.2.0**. Proposed publication **2026-12-04**. Confirm the date before final commit qualification and requalify the metadata if the publication date changes.
 
 Publication requires final-commit CI, artifact-bound owner authorization and independent verification of the public distributions. Checked source, API, example and documentation items record earlier review of the relevant source and examples.
 
 ## Release preparation
 
-- [ ] Verify version string, numeric macros and both package manifests agree on 2.1.2.
-- [ ] Verify README current version and migration direction.
-- [ ] Verify one dated v2.1.2 changelog entry and an empty `[Unreleased]` section. Preserve v2.1.1 and earlier entries.
+- [x] Verify version string, numeric macros and both package manifests agree on 2.2.0.
+- [x] Verify README current version and migration direction.
+- [x] Verify one dated v2.2.0 changelog entry and an empty `[Unreleased]` section. Preserve v2.1.2 and earlier entries.
 - [ ] Confirm the actual publication date, proposed tag and final release notes against both manifests before tagging.
-- [ ] Confirm equivalence to v2.1.1 for the implementation, public headers apart from the two version macros, examples, build configuration, dependency pins and functional regressions.
+- [ ] Verify default behavior against v2.1.2 and review the opt-in configuration and its regression evidence.
 - [ ] Verify the complete Git index and final tree against the public source inventory.
 
 ## Distribution
 
-Use the artifact-bound LMB Harness v4.1.0 release procedure. The destinations
-are GitHub release `littlemanbuilds/ESP32_MCPWM` at `v2.1.2`, PlatformIO
-Registry library `littlemanbuilds/ESP32_MCPWM` at `2.1.2`, and Arduino
-Library Manager library `ESP32_MCPWM` at `2.1.2` via GitHub tag indexing.
+Use the artifact-bound LMB Harness v4.1.2 release procedure. The destinations
+are GitHub release `littlemanbuilds/ESP32_MCPWM` at `v2.2.0`, PlatformIO
+Registry library `littlemanbuilds/ESP32_MCPWM` at `2.2.0`, and Arduino
+Library Manager library `ESP32_MCPWM` at `2.2.0` via GitHub tag indexing.
 The release uses GitHub's generated source archives.
 
 - [ ] Build and verify the exact commit's GitHub ZIP and tarball, PlatformIO Core 6.1.19 archive, and Arduino reference ZIP against the positive inventories.
@@ -77,22 +77,43 @@ and the pinned current SDK smoke sketch and six examples.
 
 - [ ] `final-source-zip` — exact final source ZIP unpacked and validated, including host checks and release contracts.
 - [ ] `final-registry-package` — exact final PlatformIO archive reviewed for public files, contents and package version.
-- [ ] `final-remote-ci` — host and source ZIP checks, ESP32-S3 smoke build and all six public examples pass on the exact final commit with Python 3.11 and PlatformIO Core 6.1.19.
+- [ ] `final-remote-ci` — host and source ZIP checks, both pinned ESP32-S3 smoke builds and all six public examples pass on the exact final commit with Python 3.11 and PlatformIO Core 6.1.19.
 
 ## Isolated ESP32-S3 bench
 
+The previous exact dual-SDK candidate passed scoped fresh-drive, 982/983/1015,
+GPIO lifecycle and active GPIO18 mixed-timer observations. The hardened
+supplemental images retained this evidence and measured direct reversal and
+valid dither transitions on both pinned SDKs. The supplemental bench also
+recorded output truth tables, peer conflicts and reuse, dead-time and hardware
+fault actions, public capture limits, and bounded software-fault and API timing.
+
+Rising, falling and both-edge capture were exercised at 1 and 20 kHz on both
+SDKs. At 50 kHz on the current SDK, 1,718 observed both-edge transitions yielded
+1,717 callbacks after the initial edge. At 100 kHz on the legacy SDK, 5,092
+transitions yielded 3,369 callbacks. The current SDK's 100 kHz analyser
+acquisition completed, but the fixture's UART status reply did not arrive, so
+no callback count was established. The last interval may remain readable after
+the signal stops. Use the capture sequence to detect a newly measured interval.
+The tested rates describe the isolated workload and establish no lossless range.
+Consumer-specific scheduler and powered-system validation remain integration
+gates. Final-commit and distribution verification remain release gates.
+
 Earlier logic-only observations include center-aligned 20 kHz steady PWM, immediate 16 Hz timer reuse, EN-less running-retune rejection, software and peripheral fault transitions, and GPIO teardown. Separate destruction-marker captures showed EN and each PWM pin low in the observed windows. The 500 kHz percentage midpoint passed in up- and down-count modes with operator-reported 2.000 µs period and 1.000 µs HIGH on PWM B. These observations cover the captured windows and setup only, including no measurement of pull-down strength or simultaneous three-pin release.
 
-For the v2.1.2 packaging correction, independently verify the applicability of the v2.1.1 observations against source equivalence. The broader qualification items below remain open for their original scope.
+Independently verify the applicability of v2.1.1 observations to the legacy
+path. The broader qualification items retain their original scope.
 
 - [x] `hw-shutdown-20khz` — isolated 20 kHz center-aligned ESP32-S3 GPIO qualification passed 179 shutdown transitions on Arduino-ESP32 2.0.17 and 168 on 3.3.8. Observed latest post-EN rises were 2.7125 µs and 0.7625 µs respectively. These are sample maxima for the scored GPIO windows.
 
-- [ ] `hw-output` — complete logic-level drive/coast/disable truth table and remaining supported-mode frequency and duty endpoints.
-- [ ] `hw-reuse` — characterize low-frequency lifecycle, resource reuse, failed-recovery containment and enabled commissioning on hardware.
-- [ ] `hw-transitions` — resolve short transients, EN sequencing and EN-less pad-to-pad shutdown skew.
-- [ ] `hw-deadtime` — verify physical delay where legacy deadtime counts are used. The API forwards counts without a nanosecond conversion.
-- [ ] `hw-peripheral-fault` — measure peripheral fault latency and A/B action on real silicon.
-- [ ] `hw-software-fault` — measure worst-case software fault latency for the intended scheduler workload.
+- [x] `hw-high-resolution-20khz` — retained dual-SDK fine-duty, narrow-pulse, mixed-timer and recovery observations. The supplemental images repeated the channel-subset controls.
+- [x] `hw-fresh-drive-admission` — retained exact-image first-drive, coast, STOP/start, repeated setup and fault recovery evidence for unchanged admission paths. The original 1015 failure remains in the historical record. The hardened images separately exercised direct reversal in both directions and resolution profiles.
+- [x] `hw-output` — observed GPIO drive, coast, disable, brake, dither and endpoint states, with and without EN. At 500 kHz up/down alignment, the current image produced a 2.000 µs period and 1.000 µs HIGH at logical 512. Logical 511 yielded no pulse.
+- [x] `hw-reuse` — retained low-frequency GPIO reuse evidence and acquired supplemental resource conflicts, teardown, 16 Hz reacquisition, stopped and fault-active commissioning rejection and fault-clear rejection while asserted. HAL-injected failure cases remain qualified in the host model.
+- [x] `hw-transitions` — hardened direct reversal passed within the sampled logic-level bounds. In six dual-HIGH EN-less STOP captures per SDK, B fell five to seven nominal samples after A on 2.0.17 and five samples after A on 3.3.8. Both legacy pads stayed LOW through start until a fresh drive command. Paired legacy coast observations remain separate.
+- [x] `hw-deadtime` — observed complementary GPIO gaps for RED/FED pairs 12/18 and 60/90 at 16 kHz-class and 20 kHz carrier settings on both pinned SDKs. These are legacy counts, with sample-based timing.
+- [x] `hw-peripheral-fault` — observed Hold, ForceLow and ForceHigh in cycle-by-cycle and one-shot modes, with driver rejection during assertion and the configured automatic or explicit recovery at the generator.
+- [x] `hw-software-fault` — verified handling when serviced and characterized assertion, poll entry and GPIO response on both SDKs within the applied fixture loads. The 144-trial legacy follow-up covered immediate polling, a 10 ms deferral and a 10 ms deferral with deterministic CPU work. In four withheld-poll trials, PWM and EN remained active after software had observed the fault. The application serviced it 95–98 ms after assertion. Each application must define and verify its own worst-case polling workload and response deadline.
 
 ## Powered-system integration
 

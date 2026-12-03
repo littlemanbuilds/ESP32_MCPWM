@@ -137,7 +137,8 @@ The pinned release CI baseline is:
 - pioarduino Espressif32 55.03.38;
 - Arduino-ESP32 3.3.8.
 
-The current ESP32-S3 gate uses that pinned platform/framework baseline. A floating/latest build is not release evidence.
+ESP32-S3 smoke CI also builds against Espressif32 6.12.0 / Arduino-ESP32
+2.0.17. Public examples build on the pinned current baseline.
 
 A successful compile does not prove that every peripheral signal can be routed to every physical board pin; check the selected SoC and board documentation.
 
@@ -154,6 +155,11 @@ That future backend migration should be handled as a dedicated library release r
 ## Beginner path
 
 If this is your first time using MCPWM, start here and ignore the advanced fault/capture sections initially.
+
+Start with a logic analyser, common ground and the bridge and motor disconnected.
+For powered use, specify inactive bias at the receiver during reset and GPIO
+release. Use a default-disable mechanism independent of MCU output ownership
+and verify the bridge truth table before connecting actuators.
 
 ### 1. Wire one H-bridge
 
@@ -270,7 +276,17 @@ Dir::CW
 Dir::CCW
 ```
 
-The library does not insert a reversal pause. A higher-level controller must remove torque, verify its reversal conditions and then issue the new direction.
+For an ordinary EN-controlled bridge, a direct single-route reversal withdraws EN,
+mutes both PWM routes, and proves both compares quiet across a timer boundary
+before enabling the new route. This is an electrical ordering guard. The
+application must establish mechanical reversal conditions before issuing the
+command. EN-less bridges and configurations using peripheral fault or dead-time
+actions retain their configured routing policies. Use a confirmed explicit coast
+before reversing a powered mechanism.
+
+Malformed direction values return `InvalidCommand` without changing the existing
+drive. `changeDir()` leaves an unrecognized value intact so the drive call can
+reject it.
 
 ---
 
@@ -297,13 +313,53 @@ hardware.input_max = 1023;
 
 `pwm_freq_hz` specifies the intended GPIO waveform frequency. The pinned
 ESP32 and ESP32-S3 configurations use a 1 MHz timer for edge-aligned up or
-down counting and a 2 MHz timer for center-aligned up/down counting. Setup
+down counting and, by default, a 2 MHz timer for center-aligned up/down counting. Setup
 and runtime accept 16–500,000 Hz in all three drive modes. Freeze mode is
 rejected. The upper limit preserves a usable timer period. The driver chooses
 the closest frequency representable through the legacy timer API. Duty and
 frequency quantization become coarse near the upper limit. Other users of
 the MCPWM group must preserve its default clock and leave owned timer events,
 output routing and resources under this driver's control.
+
+#### Higher-resolution center-aligned PWM
+
+Set these fields before calling `setup()` on ESP32-S3 with Arduino-ESP32
+2.0.17 / ESP-IDF 4.4.7 or Arduino-ESP32 3.3.8 / ESP-IDF 5.5.4.
+
+```cpp
+hardware.pwm_freq_hz = 20000;
+hardware.counter = MCPWM_UP_DOWN_COUNTER;
+hardware.pwm_resolution = MotorPwmResolution::CenterAligned20kHzHighResolution;
+```
+
+Check the setup result before driving. Unsupported targets, SDK versions,
+alignment or frequency return `MotorSetupError::Unsupported`. A timer or
+register configuration failure returns `HardwareInitFailed` when cleanup
+succeeds. Select another frequency or resolution through a fresh setup. A
+different-frequency runtime request returns `MotorOperationError::Unsupported`.
+
+The timer uses the existing 10 MHz group clock with a divider of one.
+At 20 kHz the programmed count is 250 per half-cycle, compared with 50
+for legacy center-aligned PWM. This gives a modeled steady duty step of
+0.4 percentage points, or 200 ns of aggregate HIGH time per 50 µs period.
+The default logical range remains 1–1023 for drive, with zero output
+requested through the appropriate stop or coast operation.
+
+The legacy mapping rounds percentage requests to logical counts first. For
+a fractional logical command `n` and maximum `N`, the SDK comparator is
+`floor((period + 1) × n / N)` using floating-point arithmetic, capped at
+`period - 1` to avoid peak coincidence. Full demand has no compare match.
+The modeled worst absolute and RMS error across logical commands 0–1023
+are 1.955 and 0.812 percentage points in legacy mode, and 0.391 and 0.163 in
+high-resolution mode. A 59.5% percentage request can produce 59.6% and an
+85% request can produce 85.2% with the finer timer. These are modeled
+steady duties. Quantization, update timing and fault response all matter
+when specifying an electrical duty limit.
+
+The existing pin, timer and group ownership rules apply. When bringing
+up multiple timers in a group, configure them before sending drive commands
+because the legacy SDK initializes shared shadow registers. The GPIO
+loopback qualification for the opt-in timer is tracked in the release checklist.
 
 Setup and teardown hold both PWM pins low at the GPIO matrix while changing
 timer state, even without an EN pin. Timer reuse waits for a fresh hardware
@@ -315,15 +371,43 @@ teardown quarantines the occupied resources until reboot. Explicit stop and
 teardown on an EN-less bridge switch the two GPIO routes separately, so validate
 how the bridge responds to the intermediate input state.
 
+For an ordinary EN-controlled bridge, a fresh single-direction command from
+EN LOW holds both PWM pads low while staging zero duty and observing a timer
+peak followed by zero. The driver reconnects the quiet PWM routes, asserts EN
+and then publishes the new duty. This applies to first drive after setup,
+drive after HiZ coast, restart, recovery or a frequency change, and single-route
+commissioning when enabled. The bridge briefly sees EN HIGH with both PWM
+inputs LOW. Check that state against its truth table. EN-less bridges,
+configured peripheral faults and dead time, awake coast, braking and two-route
+commands follow their existing output policies.
+
+If the current fresh admission fails, EN is held or returned LOW. A failed
+compare commit also attempts to mute the PWM pads and clear both compares.
+If a newer command supersedes the request during admission, the newer command
+controls the outputs. Without a latched fault or lifecycle recovery barrier,
+a subsequent drive is a new request and must prove the quiet timer boundary
+again. A successful zero write alone only stages the shadow compare. Follow
+the fault or lifecycle recovery procedure when the driver reports an active
+fault or failed stop.
+
 A successful `stop()` keeps ownership and drives PWM A, PWM B and configured EN
 low. Successful resource release, including destruction or teardown before
 re-setup, switches both PWM pads to inputs with weak internal pull-downs and
-releases EN the same way after the PWM pads. The library then relinquishes its
-reservation. Internal pulls provide only weak bias and cannot guarantee a low
-voltage against external circuitry or throughout reset and power sequencing.
-For safety-relevant installations, use appropriate external pull-downs and
-default-disable circuitry that keeps the bridge inactive independently of MCU
-pin state.
+releases EN the same way after the PWM pads. The driver establishes that bias
+before disabling output drive and keeps it through GPIO reacquisition.
+The library then relinquishes its reservation. During that interval the pads
+are high-impedance inputs. Internal pulls provide only weak bias and cannot
+guarantee a low voltage against external circuitry or throughout reset and
+power sequencing.
+
+If the bridge requires a defined inactive level while the pads are released,
+provide external bias at its PWM and EN inputs as appropriate for the bridge
+truth table. Size the bias for the receiver's inactive threshold and worst-case
+leakage or bias from connected circuitry, including test instruments. Verify
+that the resulting load still preserves actively driven levels and pulse widths.
+Where unexpected motion presents a hazard, provide hardware that defaults the
+bridge to disabled independently of MCU pin state, including during reset,
+power sequencing, and resource release.
 
 Optional MCPWM dead-time configuration remains available through the same structure.
 Despite their historical `_ns` names, `deadtime_red_ns` and `deadtime_fed_ns`
@@ -400,7 +484,17 @@ result.software_fault_enabled
 result.hardware_fault_enabled
 ```
 
-Representative errors include invalid pins/frequency/range, dither timing, MCPWM initialization, timer initialization and hardware-fault configuration. `Unsupported` means a custom driver does not implement requested optional setup behavior. `ContainmentFailed` takes precedence when replacing or rolling back a configuration could not reliably contain the previous/partial output.
+Setup rejects malformed active option values before initializing new peripherals.
+Use `-1` for an unused optional pin. Invalid freewheel selections are rejected at
+setup and at runtime. A rejected runtime selection leaves the current policy and
+output request in place. Hardware fault mode and output actions are checked when
+the peripheral fault path is configured.
+
+Representative setup errors cover pins, timer frequency or range, dither timing,
+MCPWM and timer initialization, and hardware-fault configuration. `Unsupported`
+also reports unavailable or malformed optional behavior. `ContainmentFailed`
+takes precedence when replacing or rolling back a configuration could not
+reliably contain previous or partial outputs.
 
 ---
 
@@ -426,9 +520,19 @@ changed
 sequence
 ```
 
-`sequence` is a monotonic successful-operation counter. A rejected operation does not pretend that the hardware changed.
+For `HBridgeMotor`, `sequence` advances on each successful operation, including
+an idempotent success. On success, `changed` reports a change in the requested
+operation state. For requests that fail after a known lifecycle transition, such
+as a failed retune after stopping the timer, the result can report that change.
 
-`changed` reports an observable driver or output change. A failed operation can change state when containment or a partial update succeeds. The operation sequence advances on successful changes. Reapplying an already-current drive, coast, disable, brake, freewheel selection or lifecycle state returns success with `changed == false`, even if the driver deliberately reasserts hardware for safety.
+A failed drive write returns `HardwareWriteFailed` with `changed == false` and
+the previous successful sequence. The driver may already have withdrawn EN and
+attempted to stage zero compares. A `changed` value of `false` on error does
+not certify electrical continuity. The semantic mode can still reflect the
+last successful drive. The commanded percentages describe the latest published
+request, and EN status, hardware readback and the operation error describe
+different parts of the outcome. Readback can show staged compares that are still
+waiting for a timer boundary.
 
 Representative errors include:
 
@@ -520,7 +624,12 @@ The GPIO ISR records synchronized fault state. The configured bridge action is a
 motor.pollFaults();
 ```
 
-This path is therefore **scheduler-dependent**.
+This path is therefore **scheduler-dependent**. The ISR can record the fault
+while the previous output continues. If the application delays polling, the
+configured action is deferred until the fault is serviced. Schedule
+`pollFaults()` to meet the application's response deadline and validate that
+deadline under its worst-case load. The library provides no fixed
+fault-to-output latency for this path.
 
 Use it for:
 
@@ -686,9 +795,9 @@ and leaves the outputs disabled. A subsequent compare, restart, or dither
 failure can return an error after the new request was programmed. Check both
 the operation result and status, and recover before commanding drive.
 
-When upgrading from v2.1.1 to v2.1.2, update the dependency version and rebuild.
-This release changes distribution packaging. Motor behavior and the public API
-remain the same. After HiZ
+When upgrading from v2.1.2 to v2.2.0, update the dependency version and rebuild.
+Existing configurations retain the legacy timer. Select the new timer explicitly
+if finer physical duty steps are needed. After HiZ
 coast or successful recovery, issue fresh drive demand and check the result.
 Allow for a quiet timer boundary when PWM resumes. After stop, use the existing
 `start()` lifecycle before requesting drive.
@@ -718,6 +827,10 @@ const uint32_t interval = motor.getLastCapturePeriodUs();
 or supply an ISR callback.
 
 The capture timestamp/period and sequence are synchronized with task-context readers. Unsigned timestamp subtraction preserves normal `micros()` rollover behavior.
+The last interval remains readable when the input stops. Compare
+`status().capture_sequence` across observations to tell whether a new interval
+arrived. A sequence change is a new library measurement, with acquisition
+limited by signal rate, interrupt contention and callback work.
 
 This helper measures edge intervals; it does not interpret wheel speed, RPM or vehicle motion for the application.
 
@@ -905,7 +1018,9 @@ on macOS, `g++` is commonly an alias for Clang.
 
 ### Target CI
 
-GitHub Actions installs PlatformIO Core 6.1.19 and contains pinned pioarduino Espressif32 55.03.38 / Arduino-ESP32 3.3.8 library compile gates using `pio ci --project-conf platformio.ini --lib=.` for the ESP32-S3 smoke sketch and every public example.
+GitHub Actions uses PlatformIO Core 6.1.19 and `pio ci --project-conf platformio.ini --lib=.`.
+The ESP32-S3 smoke sketch builds with Espressif32 6.12.0 and pioarduino
+Espressif32 55.03.38. The pinned pioarduino build also covers every public example.
 
 Local host tests are **not** a substitute for those target compiler gates.
 
@@ -1149,7 +1264,7 @@ ESP32_MCPWM/
 Current version:
 
 ```text
-2.1.2
+2.2.0
 ```
 
 See [CHANGELOG.md](CHANGELOG.md) for detailed release history.

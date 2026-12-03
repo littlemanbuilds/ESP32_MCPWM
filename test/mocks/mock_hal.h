@@ -24,6 +24,7 @@
 
 using esp_err_t = int;
 static constexpr esp_err_t ESP_OK = 0;
+static constexpr esp_err_t ESP_FAIL = -1;
 
 #define ESP_ERROR_CHECK(expr)       \
     do                              \
@@ -108,7 +109,9 @@ enum mcpwm_duty_type_t
 
 enum mcpwm_deadtime_type_t
 {
-    MCPWM_ACTIVE_HIGH_COMPLIMENT_MODE
+    MCPWM_DEADTIME_BYPASS = 0,
+    MCPWM_ACTIVE_HIGH_COMPLIMENT_MODE = 5,
+    MCPWM_DEADTIME_TYPE_MAX = 9
 };
 
 struct mcpwm_config_t
@@ -155,6 +158,7 @@ enum class EventKind
     PinMode,
     GpioReset,
     GpioInputRelease,
+    GpioPullDown,
     DigitalWrite,
     GpioLatch,
     McpwmGpioInit,
@@ -256,6 +260,7 @@ constexpr uint32_t full_event = 4U;
 extern std::array<std::array<PwmTimer, 3>, 2> pwm_timers;
 extern std::unordered_map<int, std::pair<mcpwm_unit_t, mcpwm_io_signals_t>> pwm_routes;
 extern unsigned live_period_writes;
+extern std::array<uint32_t, 2> group_dividers;
 extern unsigned active_reinitializations;
 extern unsigned unsafe_routes;
 extern unsigned remaps_while_enabled;
@@ -287,6 +292,7 @@ extern esp_err_t fault_deinit_result;
 extern esp_err_t timer_create_result;
 extern esp_err_t timer_start_result;
 extern void (*duty_hook)();
+extern void (*critical_exit_hook)();
 extern void (*fault_mode_hook)();
 extern void (*start_hook)();
 extern void (*timer_start_hook)();
@@ -303,6 +309,7 @@ inline void reset()
     pwm_timers = {};
     pwm_routes.clear();
     live_period_writes = 0;
+    group_dividers = {16U, 16U};
     active_reinitializations = 0;
     unsafe_routes = 0;
     remaps_while_enabled = 0;
@@ -333,6 +340,7 @@ inline void reset()
     timer_create_result = ESP_OK;
     timer_start_result = ESP_OK;
     duty_hook = nullptr;
+    critical_exit_hook = nullptr;
     fault_mode_hook = nullptr;
     start_hook = nullptr;
     timer_start_hook = nullptr;
@@ -358,6 +366,7 @@ static constexpr int LOW = 0;
 static constexpr int HIGH = 1;
 static constexpr int INPUT = 0;
 static constexpr int OUTPUT = 1;
+static constexpr int PULLDOWN = 8;
 static constexpr int INPUT_PULLUP = 2;
 static constexpr int INPUT_PULLDOWN = 3;
 static constexpr int CHANGE = 4;
@@ -369,8 +378,8 @@ static constexpr int FALLING = 6;
 
 inline void pinMode(int pin, int mode)
 {
-    mock_hal::pin_modes[pin] = mode;
-    mock_hal::pin_pulls[pin] = {mode == INPUT_PULLUP, mode == INPUT_PULLDOWN};
+    mock_hal::pin_modes[pin] = mode & ~PULLDOWN;
+    mock_hal::pin_pulls[pin] = {mode == INPUT_PULLUP, mode == INPUT_PULLDOWN || (mode & PULLDOWN) != 0};
     mock_hal::events.push_back({mock_hal::EventKind::PinMode, pin, mode});
 }
 
@@ -559,8 +568,11 @@ inline esp_err_t mcpwm_timer_set_resolution(mcpwm_unit_t unit, mcpwm_timer_t tim
 {
     if (mock_hal::resolution_result != ESP_OK)
         return mock_hal::resolution_result;
-    constexpr uint32_t group_hz = 160000000U / 16U;
-    mock_hal::pwm_timers[unit][timer].resolution_hz = group_hz / (group_hz / resolution);
+    const uint32_t group_hz = 160000000U / mock_hal::group_dividers[unit];
+    const uint32_t divider = group_hz / resolution;
+    if (divider == 0U)
+        return ESP_FAIL;
+    mock_hal::pwm_timers[unit][timer].resolution_hz = group_hz / divider;
     return ESP_OK;
 }
 
@@ -691,6 +703,24 @@ constexpr int GPIO_MODE_INPUT = INPUT;
 constexpr int GPIO_MODE_DISABLE = -1;
 constexpr int GPIO_PULLUP_DISABLE = 0;
 constexpr int GPIO_PULLDOWN_ENABLE = 1;
+constexpr int GPIO_PULLDOWN_ONLY = 1;
+
+inline esp_err_t gpio_set_pull_mode(gpio_num_t pin, int)
+{
+    mock_hal::pin_pulls[pin] = {false, true};
+    mock_hal::events.push_back({mock_hal::EventKind::GpioPullDown, pin});
+    return ESP_OK;
+}
+
+inline esp_err_t gpio_set_direction(gpio_num_t pin, int mode)
+{
+    if (mode == GPIO_MODE_INPUT && pin == mock_hal::gpio_release_failure_pin)
+        return ESP_FAIL;
+    mock_hal::pin_modes[pin] = mode;
+    if (mode == GPIO_MODE_INPUT)
+        mock_hal::events.push_back({mock_hal::EventKind::GpioInputRelease, pin, mock_hal::pin_pulls[pin].second});
+    return ESP_OK;
+}
 inline esp_err_t gpio_set_level(gpio_num_t pin, uint32_t level)
 {
     if (mock_hal::gpio_level_result == ESP_OK)
@@ -720,9 +750,9 @@ inline esp_err_t gpio_config(const gpio_config_t *config)
             continue;
         const auto number = static_cast<int>(pin);
         mock_hal::pin_modes[number] = config->mode;
-        mock_hal::pin_pulls[number] = {config->pull_up_en != 0, config->pull_down_en != 0};
         if (config->mode == GPIO_MODE_INPUT)
-            mock_hal::events.push_back({mock_hal::EventKind::GpioInputRelease, number});
+            mock_hal::events.push_back({mock_hal::EventKind::GpioInputRelease, number, mock_hal::pin_pulls[number].second});
+        mock_hal::pin_pulls[number] = {config->pull_up_en != 0, config->pull_down_en != 0};
     }
     return ESP_OK;
 }
@@ -750,6 +780,15 @@ struct portMUX_TYPE
 };
 #define portMUX_INITIALIZER_UNLOCKED {}
 inline void portENTER_CRITICAL(portMUX_TYPE *mux) { mux->mutex.lock(); }
-inline void portEXIT_CRITICAL(portMUX_TYPE *mux) { mux->mutex.unlock(); }
+inline void portEXIT_CRITICAL(portMUX_TYPE *mux)
+{
+    mux->mutex.unlock();
+    if (mock_hal::critical_exit_hook)
+    {
+        const auto hook = mock_hal::critical_exit_hook;
+        mock_hal::critical_exit_hook = nullptr;
+        hook();
+    }
+}
 inline void portENTER_CRITICAL_ISR(portMUX_TYPE *mux) { mux->mutex.lock(); }
 inline void portEXIT_CRITICAL_ISR(portMUX_TYPE *mux) { mux->mutex.unlock(); }

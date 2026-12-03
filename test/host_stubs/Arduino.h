@@ -25,12 +25,18 @@ public:
     void println(float) {}
     void print(const char *) {}
     void print(int) {}
-    void print(unsigned int) {}
+    unsigned int unsigned_prints = 0;
+    unsigned int last_unsigned = 0;
+    void print(unsigned int value)
+    {
+        ++unsigned_prints;
+        last_unsigned = value;
+    }
     void print(unsigned long) {}
     void print(float) {}
     int available() const { return 0; }
     int read() { return -1; }
 };
 
-static HostSerial Serial;
+extern HostSerial Serial;
 inline void tone(uint8_t, unsigned int) {}

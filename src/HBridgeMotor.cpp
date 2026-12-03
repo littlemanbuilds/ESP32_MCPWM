@@ -13,6 +13,7 @@
 #include "HBridgeMotor.h"
 
 #include <driver/gpio.h>
+#include <esp_idf_version.h>
 #include <esp_rom_gpio.h>
 #include <soc/gpio_sig_map.h>
 #include <soc/mcpwm_reg.h>
@@ -41,6 +42,8 @@ constexpr uint32_t edge_timer_hz = 1000000U;
 // At 20 kHz this gives 50 ticks per half cycle, retaining 2-point duty resolution.
 // Both supported targets divide the default 10 MHz group clock by five exactly.
 constexpr uint32_t center_timer_hz = 2000000U;
+constexpr uint32_t high_resolution_timer_hz = 10000000U;
+constexpr int high_resolution_pwm_hz = 20000;
 // Initialize the SDK's module with a small nondegenerate period while the pins
 // are isolated. Changing the cached resolution before init also writes an
 // unclocked peripheral on first use in this SDK, so start with its preset clock.
@@ -49,12 +52,66 @@ constexpr uint32_t bootstrap_hz = edge_timer_hz / 64U;
 // The extra time allows synchronization and polling overhead, never proves a stop.
 constexpr uint32_t timer_event_timeout_us = 70000U;
 
+/// @brief Return the register bank offset from timer zero.
+///
+/// @param unit MCPWM group.
+/// @param timer Owned timer.
+/// @return Byte offset of the timer register bank.
+uint32_t timerRegisterOffset(mcpwm_unit_t unit, mcpwm_timer_t timer)
+{
+    const uint32_t stride = MCPWM_TIMER1_CFG0_REG(unit) - MCPWM_TIMER0_CFG0_REG(unit);
+    return static_cast<uint32_t>(timer) * stride;
+}
+
 /// @brief Read the owned timer's programmed period register.
 uint32_t timerPeriod(mcpwm_unit_t unit, mcpwm_timer_t timer)
 {
-    const uint32_t stride = MCPWM_TIMER1_CFG0_REG(unit) - MCPWM_TIMER0_CFG0_REG(unit);
-    const uint32_t config = REG_READ(MCPWM_TIMER0_CFG0_REG(unit) + static_cast<uint32_t>(timer) * stride);
+    const uint32_t config = REG_READ(MCPWM_TIMER0_CFG0_REG(unit) + timerRegisterOffset(unit, timer));
     return (config & MCPWM_TIMER0_PERIOD_M) >> MCPWM_TIMER0_PERIOD_S;
+}
+
+#if defined(CONFIG_IDF_TARGET_ESP32S3) && CONFIG_IDF_TARGET_ESP32S3 && \
+    (ESP_IDF_VERSION == ESP_IDF_VERSION_VAL(4, 4, 7) || ESP_IDF_VERSION == ESP_IDF_VERSION_VAL(5, 5, 4))
+constexpr bool high_resolution_available = true;
+
+/// @brief Verify the ESP32-S3 clock and period fields before exposing the opt-in timer.
+///
+/// @param unit MCPWM group.
+/// @param timer Owned timer.
+/// @return True when the register settings match the supported configuration.
+bool highResolutionTimerMatches(mcpwm_unit_t unit, mcpwm_timer_t timer)
+{
+    const uint32_t offset = timerRegisterOffset(unit, timer);
+    const uint32_t group = REG_READ(MCPWM_CLK_CFG_REG(unit));
+    const uint32_t cfg0 = REG_READ(MCPWM_TIMER0_CFG0_REG(unit) + offset);
+    const uint32_t cfg1 = REG_READ(MCPWM_TIMER0_CFG1_REG(unit) + offset);
+    // The S3 uses the 160 MHz parent. Register divisors are encoded minus one.
+    return ((group & MCPWM_CLK_PRESCALE_M) >> MCPWM_CLK_PRESCALE_S) == 15U &&
+           (cfg0 & MCPWM_TIMER0_PRESCALE_M) == 0U &&
+           ((cfg1 & MCPWM_TIMER0_MOD_M) >> MCPWM_TIMER0_MOD_S) == 3U &&
+           ((cfg0 & MCPWM_TIMER0_PERIOD_M) >> MCPWM_TIMER0_PERIOD_S) ==
+               high_resolution_timer_hz / (2U * high_resolution_pwm_hz);
+}
+#else
+constexpr bool high_resolution_available = false;
+
+/// @brief Report unavailable timer verification on other targets and SDKs.
+bool highResolutionTimerMatches(mcpwm_unit_t, mcpwm_timer_t)
+{
+    return false;
+}
+#endif
+
+/// @brief Check the freewheel policies implemented by the driver.
+bool validFreewheelMode(FreewheelMode mode) noexcept
+{
+    return mode == FreewheelMode::HiZ || mode == FreewheelMode::HiZ_Awake || mode == FreewheelMode::DitherBrake;
+}
+
+/// @brief Check the actions supported by the optional software fault observer.
+bool validFaultAction(FaultAction action) noexcept
+{
+    return action == FaultAction::Coast || action == FaultAction::DisableOutputs || action == FaultAction::HardBrake;
 }
 
 /// @brief Wait for the selected raw event without taking a driver lock.
@@ -86,9 +143,10 @@ uint32_t timerResolution(mcpwm_counter_type_t mode)
 /// @brief Translate physical PWM frequency into the legacy timer API argument.
 ///
 /// @param mode Selected legacy MCPWM mode.
+/// @param clock Effective timer clock in Hz.
 /// @param requested_hz Desired GPIO waveform frequency in Hz.
 /// @return Legacy frequency argument, or zero if outside the usable timer range.
-uint32_t legacyFrequency(mcpwm_counter_type_t mode, int requested_hz)
+uint32_t legacyFrequency(mcpwm_counter_type_t mode, uint32_t clock, int requested_hz)
 {
     if (requested_hz <= 0)
         return 0;
@@ -100,7 +158,6 @@ uint32_t legacyFrequency(mcpwm_counter_type_t mode, int requested_hz)
 
     // Use P+1 for edge cycles and P for a centered half cycle. The legacy
     // argument can encode only divisors of the form floor(clock / argument).
-    const uint32_t clock = timerResolution(mode);
     const uint32_t rate = centered ? 2U * hz : hz;
     const uint32_t offset = centered ? 1U : 0U;
     const uint32_t target = (clock + rate - 1U) / rate;
@@ -215,27 +272,18 @@ bool HBridgeMotor::releaseResources() noexcept
     if (!pwm_isolated_ && !isolatePwm())
         return false;
 
-    // Hand off the isolated pads without driving them or pulling them high.
-    // Keep EN driven low until both PWM pads have been handed off.
-    gpio_config_t released{};
-    released.pin_bit_mask = (UINT64_C(1) << static_cast<uint32_t>(lpwm_pin_)) |
-                            (UINT64_C(1) << static_cast<uint32_t>(rpwm_pin_));
-    released.mode = GPIO_MODE_INPUT;
-    released.pull_up_en = GPIO_PULLUP_DISABLE;
-    released.pull_down_en = GPIO_PULLDOWN_ENABLE;
-    if (gpio_config(&released) != ESP_OK)
+    // Both supported SDKs change output enable before pulls in gpio_config().
+    // Establish the bias while the low latch is still driving, then change
+    // direction without rewriting the mux. Keep EN low through PWM release.
+    const auto release = [](int pin) {
+        const auto gpio = static_cast<gpio_num_t>(pin);
+        return gpio_set_pull_mode(gpio, GPIO_PULLDOWN_ONLY) == ESP_OK &&
+               gpio_set_direction(gpio, GPIO_MODE_INPUT) == ESP_OK;
+    };
+    if (!release(lpwm_pin_) || !release(rpwm_pin_) || (use_en_ && !release(en_pin_)))
     {
         (void)isolatePwm();
         return false;
-    }
-    if (use_en_)
-    {
-        released.pin_bit_mask = UINT64_C(1) << static_cast<uint32_t>(en_pin_);
-        if (gpio_config(&released) != ESP_OK)
-        {
-            (void)isolatePwm();
-            return false;
-        }
     }
     portENTER_CRITICAL(&resource_mux);
     reservations[mcpwm_unit_][mcpwm_timer_] = ResourceReservation{};
@@ -320,19 +368,23 @@ MotorSetupResult HBridgeMotor::setup(const MotorMCPWMConfig &hw, const MotorBeha
     pwm_freq_hz_ = hw.pwm_freq_hz;
     input_max_ = hw.input_max;
     counter_mode_ = hw.counter;
+    const bool high_resolution = hw.pwm_resolution == MotorPwmResolution::CenterAligned20kHzHighResolution;
+    pwm_timer_hz_ = high_resolution ? high_resolution_timer_hz : timerResolution(counter_mode_);
     percent_per_count_ = 100.0f / static_cast<float>(input_max_);
     soft_brake_pwm_ =
         static_cast<uint16_t>(clampValue<int>(static_cast<int>(beh_.default_soft_brake_pwm), 0, input_max_));
 
     if (en_pin_ >= 0)
     {
-        // Preload the GPIO latch even before Arduino has registered this pin.
-        if (gpio_set_level(static_cast<gpio_num_t>(en_pin_), 0) != ESP_OK)
+        // Keep the pad biased low through Arduino's GPIO mode change.
+        const auto enable = static_cast<gpio_num_t>(en_pin_);
+        if (gpio_set_level(enable, 0) != ESP_OK || gpio_set_pull_mode(enable, GPIO_PULLDOWN_ONLY) != ESP_OK)
         {
             failSetup(MotorSetupError::HardwareInitFailed);
             return setupResult();
         }
-        pinMode(en_pin_, OUTPUT);
+        esp_rom_gpio_connect_out_signal(static_cast<uint32_t>(enable), SIG_GPIO_OUT_IDX, false, false);
+        pinMode(en_pin_, OUTPUT | PULLDOWN);
         use_en_ = true;
         en_state_ = false;
     }
@@ -356,8 +408,9 @@ MotorSetupResult HBridgeMotor::setup(const MotorMCPWMConfig &hw, const MotorBeha
     mcpwm_running_ = true;
 
     if (!stopTimer() ||
-        mcpwm_timer_set_resolution(mcpwm_unit_, mcpwm_timer_, timerResolution(counter_mode_)) != ESP_OK ||
-        mcpwm_set_frequency(mcpwm_unit_, mcpwm_timer_, legacyFrequency(counter_mode_, pwm_freq_hz_)) != ESP_OK)
+        mcpwm_timer_set_resolution(mcpwm_unit_, mcpwm_timer_, pwm_timer_hz_) != ESP_OK ||
+        mcpwm_set_frequency(mcpwm_unit_, mcpwm_timer_, legacyFrequency(counter_mode_, pwm_timer_hz_, pwm_freq_hz_)) != ESP_OK ||
+        (high_resolution && !highResolutionTimerMatches(mcpwm_unit_, mcpwm_timer_)))
     {
         failSetup(MotorSetupError::HardwareInitFailed);
         return setupResult();
@@ -509,7 +562,7 @@ MotorOperationResult HBridgeMotor::drive(int speed, Dir dir) noexcept
         return reject(MotorOperation::Drive, MotorOperationError::NotSetup);
     if (hasFault())
         return reject(MotorOperation::Drive, MotorOperationError::FaultActive);
-    if (speed <= 0)
+    if (speed <= 0 || (dir != Dir::CW && dir != Dir::CCW))
         return reject(MotorOperation::Drive, MotorOperationError::InvalidCommand);
 
     lockState();
@@ -608,6 +661,12 @@ MotorOperationResult HBridgeMotor::coast() noexcept
                                  : !was_coast;
         return result(MotorOperation::Coast, MotorOperationError::None, changed);
     }
+    default:
+    {
+        const auto contained = quiesceTimer();
+        return reject(MotorOperation::Coast, contained == MotorOperationError::None
+                                                    ? MotorOperationError::InvalidCommand : contained);
+    }
     }
 
     if (!ok)
@@ -678,11 +737,8 @@ MotorOperationResult HBridgeMotor::softBrakeNow(uint16_t pwm) noexcept
     const uint16_t requested = static_cast<uint16_t>(clampValue<int>(static_cast<int>(pwm), 0, input_max_));
     const MotorOutputMode desired_mode = (requested > 0U) ? MotorOutputMode::DitherBrake : MotorOutputMode::Coast;
     const bool changed = output_mode_ != desired_mode || soft_brake_pwm_ != requested;
+    soft_brake_pwm_ = requested;
     unlockState();
-
-    const MotorOperationResult configured = setSoftBrakePWM(pwm);
-    if (!configured.ok())
-        return configured;
 
     const MotorOperationError error = startSoftBrake();
     if (error != MotorOperationError::None)
@@ -834,6 +890,9 @@ MotorOperationResult HBridgeMotor::setFreewheelMode(FreewheelMode mode) noexcept
     if (!isSetupComplete())
         return reject(MotorOperation::Coast, MotorOperationError::NotSetup);
 
+    if (!validFreewheelMode(mode))
+        return reject(MotorOperation::Coast, MotorOperationError::InvalidCommand);
+
     lockState();
     if (beh_.freewheel_mode == mode)
     {
@@ -926,6 +985,12 @@ MotorOperationResult HBridgeMotor::start() noexcept
         const bool changed = !was_running || old_mode != desired_mode;
         return result(MotorOperation::Start, MotorOperationError::None, changed);
     }
+    default:
+    {
+        const auto contained = quiesceTimer();
+        return reject(MotorOperation::Start, contained == MotorOperationError::None
+                                                    ? MotorOperationError::InvalidCommand : contained);
+    }
     }
 
     if (!ok)
@@ -953,7 +1018,9 @@ MotorOperationResult HBridgeMotor::reconfigureFrequency(int new_hz) noexcept
 {
     if (!isSetupComplete())
         return reject(MotorOperation::ReconfigureFrequency, MotorOperationError::NotSetup);
-    const uint32_t sdk_hz = legacyFrequency(counter_mode_, new_hz);
+    if (pwm_timer_hz_ == high_resolution_timer_hz && new_hz != high_resolution_pwm_hz)
+        return reject(MotorOperation::ReconfigureFrequency, MotorOperationError::Unsupported);
+    const uint32_t sdk_hz = legacyFrequency(counter_mode_, pwm_timer_hz_, new_hz);
     if (sdk_hz == 0U)
         return reject(MotorOperation::ReconfigureFrequency, MotorOperationError::InvalidCommand);
     if (hasFault())
@@ -1009,10 +1076,7 @@ MotorOperationResult HBridgeMotor::reconfigureFrequency(int new_hz) noexcept
     {
         const MotorOperationError error = startSoftBrake();
         if (error != MotorOperationError::None)
-        {
-            containFailedDither();
             return result(MotorOperation::ReconfigureFrequency, error, true);
-        }
         setOutputMode(MotorOutputMode::DitherBrake);
     }
 
@@ -1079,6 +1143,7 @@ MotorHardwareReadback HBridgeMotor::readback() const noexcept
     const bool running = mcpwm_running_;
     const bool hw_fault = hardware_fault_enabled_;
     const auto counter = counter_mode_;
+    const uint32_t clock = pwm_timer_hz_;
     const bool stopping = timer_stop_pending_ || timer_recovery_required_ || pwm_isolated_;
     const auto unit = mcpwm_unit_;
     const auto timer = mcpwm_timer_;
@@ -1092,8 +1157,8 @@ MotorHardwareReadback HBridgeMotor::readback() const noexcept
     // Neither this register nor the legacy getter measures the active divider.
     const uint32_t period = timerPeriod(unit, timer);
     const uint32_t ticks = (counter == MCPWM_UP_DOWN_COUNTER) ? 2U * period : period + 1U;
-    const uint32_t clock = timerResolution(counter);
     if (running && !stopping && ticks != 0U &&
+        (clock != high_resolution_timer_hz || highResolutionTimerMatches(unit, timer)) &&
         mcpwm_get_frequency(unit, timer) == clock / (period + 1U))
         out.frequency_hz = clock / ticks;
     out.duty_a_percent = generatorDuty(counter, period, mcpwm_get_duty(unit, timer, MCPWM_OPR_A));
@@ -1198,8 +1263,7 @@ void HBridgeMotor::softBrakeTimerTask() noexcept
         return;
     if (phase_result == OutputCommitResult::HardwareFailed)
     {
-        containFailedDither();
-        recordOperation(MotorOperation::SoftBrake, MotorOperationError::HardwareWriteFailed);
+        (void)containDitherFailure(sequence, MotorOperationError::HardwareWriteFailed);
         return;
     }
 
@@ -1254,7 +1318,8 @@ HBridgeMotor::TimerCommandResult HBridgeMotor::scheduleNextPhase(uint32_t sequen
 
     const TimerCommandResult timer_result = writeTimerUntilCurrent(timer_sequence, true, timeout);
     if (timer_result == TimerCommandResult::TimerFailed)
-        return containDitherTimerFailure(sequence);
+        return containDitherFailure(sequence, MotorOperationError::TimerFailed)
+                   ? TimerCommandResult::TimerFailed : TimerCommandResult::StaleOrCancelled;
     return timer_result;
 }
 
@@ -1307,8 +1372,13 @@ MotorOperationError HBridgeMotor::startSoftBrake() noexcept
     const uint32_t sequence = ++soft_sequence_;
     unlockState();
 
-    if (applyDitherPhase(BrakePhase::Coast, sequence) != OutputCommitResult::Committed)
+    const OutputCommitResult initial = applyDitherPhase(BrakePhase::Coast, sequence);
+    if (initial != OutputCommitResult::Committed)
+    {
+        if (initial == OutputCommitResult::HardwareFailed)
+            (void)containDitherFailure(sequence, MotorOperationError::HardwareWriteFailed);
         return MotorOperationError::HardwareWriteFailed;
+    }
     const TimerCommandResult timer_result = scheduleNextPhase(sequence);
     if (timer_result != TimerCommandResult::Applied)
         return (timer_result == TimerCommandResult::TimerFailed) ? MotorOperationError::TimerFailed
@@ -1329,32 +1399,22 @@ void HBridgeMotor::stopSoftBrake() noexcept
     (void)writeTimerUntilCurrent(timer_sequence, false, 0);
 }
 
-void HBridgeMotor::containFailedDither() noexcept
+bool HBridgeMotor::containDitherFailure(uint32_t sequence, MotorOperationError error) noexcept
 {
-    stopSoftBrake();
-    const bool zeroed = commandOutput(false, 0.0f, 0.0f);
-
-    lockState();
-    const bool independently_disabled = use_en_ && !en_state_;
-    output_mode_ = zeroed                   ? MotorOutputMode::Coast
-                   : independently_disabled ? MotorOutputMode::Disabled
-                                            : MotorOutputMode::Uncertain;
-    unlockState();
-}
-
-HBridgeMotor::TimerCommandResult HBridgeMotor::containDitherTimerFailure(uint32_t sequence) noexcept
-{
+    // The failed phase is untimed or its one-shot has already fired. Keep
+    // containment and diagnostics under the same dither-generation check.
     lockState();
     if (soft_sequence_ != sequence)
     {
         unlockState();
-        return TimerCommandResult::StaleOrCancelled;
+        return false;
     }
 
     soft_active_ = false;
     ++soft_sequence_;
     commanded_timer_active_ = false;
     commanded_timer_us_ = 0;
+    ++timer_sequence_;
 
     commanded_enable_ = false;
     commanded_a_percent_ = 0.0f;
@@ -1364,7 +1424,7 @@ HBridgeMotor::TimerCommandResult HBridgeMotor::containDitherTimerFailure(uint32_
     if (contained == OutputCommitResult::Stale)
     {
         unlockState();
-        return TimerCommandResult::StaleOrCancelled;
+        return false;
     }
 
     const bool independently_disabled = use_en_ && !en_state_;
@@ -1372,9 +1432,9 @@ HBridgeMotor::TimerCommandResult HBridgeMotor::containDitherTimerFailure(uint32_
                    : independently_disabled                     ? MotorOutputMode::Disabled
                                                                 : MotorOutputMode::Uncertain;
     last_operation_ = MotorOperation::SoftBrake;
-    last_operation_error_ = MotorOperationError::TimerFailed;
+    last_operation_error_ = error;
     unlockState();
-    return TimerCommandResult::TimerFailed;
+    return true;
 }
 
 bool HBridgeMotor::recomputeSoftDurations() noexcept
@@ -1417,7 +1477,8 @@ bool HBridgeMotor::recomputeSoftDurations() noexcept
 // ---- Hardware output ---- //
 
 HBridgeMotor::OutputCommitResult HBridgeMotor::writeHardwareOutput(uint32_t sequence, bool enable, float a_percent,
-                                                                   float b_percent, bool suppress_pwm) noexcept
+                                                                   float b_percent, bool suppress_pwm,
+                                                                   bool fresh_drive) noexcept
 {
     // state_mux_ is deliberately held by the caller from the freshness check
     // through each physical commit. This is the linearization boundary between
@@ -1461,8 +1522,10 @@ HBridgeMotor::OutputCommitResult HBridgeMotor::writeHardwareOutput(uint32_t sequ
         return mcpwm_set_duty(mcpwm_unit_, mcpwm_timer_, channel, comparatorDuty(counter_mode_, period, percent));
     };
 
-    const auto contain_after_failure = [this, sequence, &writeDuty]() -> OutputCommitResult
+    const auto contain_after_failure = [this, sequence, fresh_drive, &writeDuty]() -> OutputCommitResult
     {
+        if (sequence != output_sequence_)
+            return OutputCommitResult::Stale;
         if (use_en_ && en_state_)
         {
             digitalWrite(en_pin_, LOW);
@@ -1471,14 +1534,28 @@ HBridgeMotor::OutputCommitResult HBridgeMotor::writeHardwareOutput(uint32_t sequ
 
         if (sequence != output_sequence_)
             return OutputCommitResult::Stale;
-        if (writeDuty(MCPWM_OPR_A, 0.0f) == ESP_OK)
-            last_a_percent_ = 0.0f;
+        if (fresh_drive)
+            pwm_coast_suppressed_ = routePwmLow();
+
+        const esp_err_t zero_a = writeDuty(MCPWM_OPR_A, 0.0f);
         if (sequence != output_sequence_)
             return OutputCommitResult::Stale;
-        if (writeDuty(MCPWM_OPR_B, 0.0f) == ESP_OK)
-            last_b_percent_ = 0.0f;
-        return (sequence == output_sequence_) ? OutputCommitResult::HardwareFailed : OutputCommitResult::Stale;
+        last_a_percent_ = zero_a == ESP_OK ? 0.0f : -1.0f;
+        const esp_err_t zero_b = writeDuty(MCPWM_OPR_B, 0.0f);
+        if (sequence != output_sequence_)
+            return OutputCommitResult::Stale;
+        last_b_percent_ = zero_b == ESP_OK ? 0.0f : -1.0f;
+        return OutputCommitResult::HardwareFailed;
     };
+
+    const uint32_t fault_sequence = fault_sequence_;
+    if (fresh_drive)
+    {
+        // The caller proved both generators quiet and routed them with EN low.
+        // A running timer can latch demand before the SDK duty call returns.
+        digitalWrite(en_pin_, HIGH);
+        en_state_ = true;
+    }
 
     if (a_percent != last_a_percent_)
     {
@@ -1507,6 +1584,9 @@ HBridgeMotor::OutputCommitResult HBridgeMotor::writeHardwareOutput(uint32_t sequ
     {
         if (sequence != output_sequence_)
             return OutputCommitResult::Stale;
+        if (fresh_drive && (fault_sequence != fault_sequence_ ||
+                            (safety_.fault_gpio >= 0 && faultInputActive())))
+            return contain_after_failure();
         if (use_en_ && !en_state_)
         {
             digitalWrite(en_pin_, HIGH);
@@ -1533,9 +1613,26 @@ bool HBridgeMotor::commandOutput(bool enable, float a_percent, float b_percent, 
     commanded_a_percent_ = a_percent;
     commanded_b_percent_ = b_percent;
     const uint32_t sequence = ++output_sequence_;
-    OutputCommitResult committed = enable ? restoreCoastRoutes(sequence, allow_fault) : OutputCommitResult::Committed;
+    const bool route_a = a_percent > 0.0f && b_percent == 0.0f;
+    const bool route_b = b_percent > 0.0f && a_percent == 0.0f;
+    const bool reversal = (route_a && last_a_percent_ == 0.0f && last_b_percent_ > 0.0f) ||
+                          (route_b && last_b_percent_ == 0.0f && last_a_percent_ > 0.0f);
+    const bool fresh_drive = enable && !allow_fault && canSuppressCoast() && (route_a || route_b) &&
+                             (!en_state_ || reversal);
+    OutputCommitResult committed = OutputCommitResult::Committed;
+    if (fresh_drive && (!mcpwm_running_ || pwm_isolated_ || timer_stop_pending_ || timer_recovery_required_))
+    {
+        unlockState();
+        return false;
+    }
+    // Even connected routes can still hold an active predecessor compare after
+    // a zero shadow write. Prove a new quiet boundary with the pads muted.
+    if (fresh_drive && !pwm_coast_suppressed_)
+        committed = writeHardwareOutput(sequence, false, 0.0f, 0.0f, true);
+    if (enable && committed == OutputCommitResult::Committed)
+        committed = restoreCoastRoutes(sequence, allow_fault);
     if (committed == OutputCommitResult::Committed)
-        committed = writeHardwareOutput(sequence, enable, a_percent, b_percent, suppress_pwm);
+        committed = writeHardwareOutput(sequence, enable, a_percent, b_percent, suppress_pwm, fresh_drive);
     unlockState();
 
     return committed == OutputCommitResult::Committed;
@@ -1576,7 +1673,8 @@ HBridgeMotor::OutputCommitResult HBridgeMotor::restoreCoastRoutes(uint32_t seque
         (!allow_fault && (fault_latched_ || recovery_inhibited_ ||
                           (safety_.fault_gpio >= 0 && faultInputActive()))))
         return OutputCommitResult::Stale;
-    if (!reached_zero || !mcpwm_running_ || !pwm_coast_suppressed_ || pwm_isolated_ || en_state_)
+    if (!reached_zero || !mcpwm_running_ || timer_stop_pending_ || timer_recovery_required_ ||
+        !pwm_coast_suppressed_ || pwm_isolated_ || en_state_)
         return OutputCommitResult::HardwareFailed;
 
     // The original MCPWM GPIO initialization configured these pads as
@@ -1693,19 +1791,20 @@ MotorOperationError HBridgeMotor::applyFaultAction() noexcept
         return commandOutput(false, 0.0f, 0.0f, canSuppressCoast()) ? MotorOperationError::None
                                                                     : MotorOperationError::HardwareWriteFailed;
 
+    case FaultAction::HardBrake:
+        return emergencyBrake();
+
     case FaultAction::DisableOutputs:
+    default:
     {
         const MotorOperationError error = quiesceTimer();
         if (error == MotorOperationError::None)
             setOutputMode(MotorOutputMode::FaultContainment);
-        return error;
+        return error == MotorOperationError::None && !validFaultAction(safety_.fault_action)
+                   ? MotorOperationError::InvalidCommand : error;
     }
 
-    case FaultAction::HardBrake:
-        return emergencyBrake();
     }
-
-    return MotorOperationError::InvalidCommand;
 }
 
 MotorOperationError HBridgeMotor::emergencyBrake() noexcept
@@ -1981,6 +2080,7 @@ bool HBridgeMotor::isolatePwm() noexcept
         output.pin_bit_mask = (UINT64_C(1) << static_cast<uint32_t>(lpwm_pin_)) |
                               (UINT64_C(1) << static_cast<uint32_t>(rpwm_pin_));
         output.mode = GPIO_MODE_OUTPUT;
+        output.pull_down_en = GPIO_PULLDOWN_ENABLE;
         isolated = gpio_config(&output) == ESP_OK;
     }
     lockState();
@@ -2169,6 +2269,7 @@ MotorSetupError HBridgeMotor::prepareForSetup() noexcept
     min_phase_us_ = 50;
     dither_coast_hi_z_ = false;
     counter_mode_ = MCPWM_UP_COUNTER;
+    pwm_timer_hz_ = edge_timer_hz;
     beh_ = MotorBehaviorConfig{};
     safety_ = MotorSafetyConfig{};
     cap_ = MotorCaptureConfig{};
@@ -2201,7 +2302,8 @@ MotorSetupError HBridgeMotor::validateConfig(const MotorMCPWMConfig &hw, const M
         static_cast<int>(hw.sig_r) != 2 * static_cast<int>(hw.timer) + 1)
         return MotorSetupError::InvalidTimerSignals;
     // Legacy RED/FED arguments are register counts, not nanoseconds.
-    if (hw.use_deadtime && (hw.deadtime_red_ns > UINT16_MAX || hw.deadtime_fed_ns > UINT16_MAX))
+    if (hw.use_deadtime && (hw.deadtime_red_ns > UINT16_MAX || hw.deadtime_fed_ns > UINT16_MAX ||
+                            static_cast<unsigned>(hw.deadtime_type) >= MCPWM_DEADTIME_TYPE_MAX))
         return MotorSetupError::InvalidDeadtime;
     if (!GPIO_IS_VALID_OUTPUT_GPIO(hw.lpwm_pin) || !GPIO_IS_VALID_OUTPUT_GPIO(hw.rpwm_pin))
         return MotorSetupError::InvalidPwmPin;
@@ -2210,9 +2312,23 @@ MotorSetupError HBridgeMotor::validateConfig(const MotorMCPWMConfig &hw, const M
     if (hw.en_pin >= 0 &&
         (!GPIO_IS_VALID_OUTPUT_GPIO(hw.en_pin) || hw.en_pin == hw.lpwm_pin || hw.en_pin == hw.rpwm_pin))
         return MotorSetupError::PinConflict;
+    if (hw.en_pin < -1 || safety.fault_gpio < -1 || cap.cap_gpio < -1)
+        return MotorSetupError::PinConflict;
+    if (!validFreewheelMode(beh.freewheel_mode) ||
+        (safety.fault_gpio >= 0 && !validFaultAction(safety.fault_action)) ||
+        (cap.cap_gpio >= 0 && cap.edge != CaptureEdge::Rising &&
+         cap.edge != CaptureEdge::Falling && cap.edge != CaptureEdge::Both))
+        return MotorSetupError::Unsupported;
+    if (hardware_fault.fault_gpio < -1)
+        return MotorSetupError::InvalidHardwareFaultConfig;
     if (hw.sig_l == hw.sig_r)
         return MotorSetupError::PinConflict;
-    if (legacyFrequency(hw.counter, hw.pwm_freq_hz) == 0U)
+    if (hw.pwm_resolution != MotorPwmResolution::Legacy &&
+        (hw.pwm_resolution != MotorPwmResolution::CenterAligned20kHzHighResolution ||
+         !high_resolution_available || hw.counter != MCPWM_UP_DOWN_COUNTER ||
+         hw.pwm_freq_hz != high_resolution_pwm_hz))
+        return MotorSetupError::Unsupported;
+    if (legacyFrequency(hw.counter, timerResolution(hw.counter), hw.pwm_freq_hz) == 0U)
         return MotorSetupError::InvalidPwmFrequency;
     if (hw.input_max <= 0 || hw.input_max > static_cast<int>(UINT16_MAX))
         return MotorSetupError::InvalidInputRange;
@@ -2236,7 +2352,11 @@ MotorSetupError HBridgeMotor::validateConfig(const MotorMCPWMConfig &hw, const M
 
     if (hardware_fault.mode != HardwareFaultMode::Disabled)
     {
-        if (static_cast<int>(hardware_fault.input) >= SOC_MCPWM_GPIO_FAULTS_PER_GROUP)
+        if ((hardware_fault.mode != HardwareFaultMode::OneShot &&
+             hardware_fault.mode != HardwareFaultMode::CycleByCycle) ||
+            hardware_fault.action_a > HardwareFaultOutputAction::ForceHigh ||
+            hardware_fault.action_b > HardwareFaultOutputAction::ForceHigh ||
+            static_cast<int>(hardware_fault.input) >= SOC_MCPWM_GPIO_FAULTS_PER_GROUP)
             return MotorSetupError::InvalidHardwareFaultConfig;
         if (hardware_fault.fault_gpio < 0 || !GPIO_IS_VALID_GPIO(hardware_fault.fault_gpio))
             return MotorSetupError::InvalidHardwareFaultConfig;

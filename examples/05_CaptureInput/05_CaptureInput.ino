@@ -9,7 +9,7 @@
  * @copyright Copyright (c) 2026 Little Man Builds
  *
  * Motor wiring (ESP32-S3 DevKitC-1):
- * GPIO 4 -> LPWM, GPIO 5 -> RPWM, GPIO 6 -> EN, and common GND.
+ * No motor or H-bridge is needed. Leave GPIO 4, 5 and 6 unconnected.
  * Test wiring: connect GPIO 7 directly to GPIO 8. GPIO 7 generates a 1 kHz
  * square wave and GPIO 8 captures both edges.
  *
@@ -33,6 +33,7 @@ MotorMCPWMConfig hardware{LPWM_PIN, RPWM_PIN, EN_PIN, MCPWM_UNIT_0, MCPWM_TIMER_
 // a full waveform period for the application.
 MotorCaptureConfig capture;
 Motor motor;
+uint32_t last_sequence = 0;
 
 // ---- Setup ---- //
 
@@ -59,16 +60,24 @@ void setup()
 
 void loop()
 {
-    const uint32_t edge_interval_us = motor.getLastCapturePeriodUs();
-    if (edge_interval_us == 0)
+    const uint32_t sequence = motor.status().capture_sequence;
+    if (sequence == last_sequence)
     {
-        Serial.println("No capture yet. Check the GPIO 7 to GPIO 8 jumper.");
+        Serial.println("No new interval. Check the GPIO 7 to GPIO 8 jumper or signal.");
     }
     else
     {
-        Serial.print("Edge interval: ");
-        Serial.print(edge_interval_us);
-        Serial.println(" us (about 500 us expected with Both).");
+        const uint32_t interval = motor.getLastCapturePeriodUs();
+        // An edge between reads can replace the interval. Report it on a later pass.
+        if (sequence == motor.status().capture_sequence)
+        {
+            last_sequence = sequence;
+            Serial.print("Latest adjacent-edge interval: ");
+            Serial.print(interval);
+            Serial.println(" us (about 500 us for this 1 kHz square wave).");
+        }
     }
+    // A stored interval survives signal loss. ISR load and signal frequency
+    // determine how many edges can be observed.
     delay(500);
 }

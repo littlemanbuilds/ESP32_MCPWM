@@ -28,6 +28,14 @@ int main()
     if (motor.forceOutputs(true, false).error != MotorOperationError::InvalidCommand ||
         !mock_hal::events.empty() || mock_hal::pin_levels[8] != LOW) return 6;
     if (!motor.start().ok()) return 7;
+    static bool enabled_at_latch;
+    mock_hal::duty_hook = [] {
+        delayMicroseconds(60);
+        const auto &timer = mock_hal::pwm_timers[0][0];
+        enabled_at_latch = mock_hal::pwm_routes.count(2) == 1U &&
+                           timer.highTicksForCompare(timer.active_compare[0]) != 0U &&
+                           mock_hal::pin_levels.at(8) == HIGH;
+    };
     const MotorOperationResult forced = motor.forceOutputs(true, false);
     if (!forced.ok())
         return 2;
@@ -35,6 +43,7 @@ int main()
         return 3;
     if (std::fabs(mock_hal::duties[MCPWM_UNIT_0][MCPWM_TIMER_0][MCPWM_OPR_B]) > 0.001f)
         return 4;
+    if (!enabled_at_latch) return 20;
 
     if (!forced.changed || motor.status().output_mode != MotorOutputMode::Commissioning ||
         !motor.status().enable_asserted || mock_hal::pin_levels[8] != HIGH) return 8;

@@ -11,7 +11,8 @@
  * Wiring (ESP32-S3 DevKitC-1):
  * GPIO 4 -> LPWM, GPIO 5 -> RPWM, GPIO 6 -> EN, and common GND.
  * Reconfiguration first brings the bridge to a quiet zero-duty coast state.
- * Submit a new drive command after a successful change.
+ * Submit a new drive command after a successful change. This sketch uses the
+ * legacy timer. The high-resolution option is fixed at 20 kHz.
  */
 
 #include <ESP32_MCPWM.h>
@@ -41,30 +42,38 @@ void setup()
     }
 }
 
+// End the demonstration before issuing any further output request.
+void requireSuccess(MotorOperationResult operation)
+{
+    if (operation.ok())
+        return;
+
+    Serial.print("Operation failed. Error code ");
+    Serial.println(static_cast<int>(operation.error));
+    if (!motor.disableOutputs().ok())
+        Serial.println("Disable failed. Use the independent hardware inhibit.");
+    while (true)
+        delay(1000);
+}
+
 // ---- Main loop ---- //
 
 void loop()
 {
-    Serial.println("Running with 20 kHz drive PWM.");
-    motor.drivePercent(50, Dir::CW);
+    Serial.print("Configured PWM frequency: ");
+    Serial.print(motor.status().pwm_frequency_hz);
+    Serial.println(" Hz.");
+    requireSuccess(motor.drivePercent(50, Dir::CW));
     delay(2500);
 
-    const MotorOperationResult frequency_result = motor.reconfigureFrequency(25000);
-    if (frequency_result.ok())
-    {
-        Serial.println("Changed to 25 kHz. Sending a new drive command.");
-        // Frequency changes do not restore old drive intent automatically.
-        motor.drivePercent(50, Dir::CW);
-    }
-    else
-    {
-        Serial.println("Frequency change failed; inspect status before recovery.");
-    }
+    requireSuccess(motor.reconfigureFrequency(25000));
+    Serial.print("Configured PWM frequency after retune: ");
+    Serial.print(motor.status().pwm_frequency_hz);
+    Serial.println(" Hz. Sending fresh drive.");
+    requireSuccess(motor.drivePercent(50, Dir::CW));
     delay(2500);
 
-    motor.coast();
+    requireSuccess(motor.coast());
     delay(1500);
-
-    if (!motor.reconfigureFrequency(20000).ok())
-        Serial.println("Could not restore 20 kHz.");
+    requireSuccess(motor.reconfigureFrequency(20000));
 }
